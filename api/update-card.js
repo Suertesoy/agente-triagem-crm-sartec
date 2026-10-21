@@ -6,6 +6,7 @@
 
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -64,7 +65,7 @@ const ALLOWED_FIELDS = [
   "priorityManual",
 ];
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "PUT") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -148,3 +149,6 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "Erro ao atualizar card", detail: err.message });
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

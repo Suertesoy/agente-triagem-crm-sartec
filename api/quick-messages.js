@@ -16,6 +16,7 @@
 import Redis from "ioredis";
 import crypto from "crypto";
 import { withRedisLock } from "../lib/redis-lock.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -156,7 +157,7 @@ async function handleCreate(redis, body) {
   return { status: 200, body: { success: true, message: created } };
 }
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   const redis = getRedis();
 
   try {
@@ -209,3 +210,6 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "Erro ao processar mensagens rápidas", detail: err.message });
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

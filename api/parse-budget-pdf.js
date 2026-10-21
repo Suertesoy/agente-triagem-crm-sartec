@@ -14,6 +14,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import Redis from "ioredis";
 import { downloadMedia } from "./_lib/media-storage.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -163,7 +164,7 @@ async function parseWithAI({ pdfBase64, extractedText }) {
   return JSON.parse(cleanJsonStr);
 }
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -211,3 +212,6 @@ export default async function handler(req, res) {
     return res.status(err.statusCode || 500).json({ error: "Erro ao ler PDF de orçamento com IA", details: err.message });
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

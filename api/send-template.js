@@ -26,6 +26,7 @@
 
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -85,7 +86,7 @@ export const config = {
   api: { bodyParser: { sizeLimit: "512kb" } },
 };
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -365,3 +366,6 @@ async function markTemplateSent(phone, templateType, { clientName, clientType, v
   }
   return historyPersisted;
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

@@ -5,6 +5,7 @@
 
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -24,7 +25,7 @@ const SESSION_TTL = 60 * 60 * 24 * 90; // 90 dias — retenção mínima de hist
 const VALID_PF = ["novo", "em_atendimento", "orcamento_enviado", "confirmado", "finalizado"];
 const VALID_PJ = ["novo", "em_cotacao", "proposta_enviada", "confirmado", "entregue"];
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "PUT") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -87,3 +88,6 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "Erro ao atualizar status", detail: err.message });
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

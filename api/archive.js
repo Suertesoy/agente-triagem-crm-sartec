@@ -5,6 +5,7 @@
 // ============================================================
 
 import Redis from "ioredis";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -22,7 +23,7 @@ function getRedis() {
 // 90 dias — retenção mínima de histórico
 const ARCHIVE_TTL = 60 * 60 * 24 * 90;
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method === "GET")  return handleGet(req, res);
   if (req.method === "POST") return handlePost(req, res);
   return res.status(405).json({ error: "Method Not Allowed" });
@@ -94,3 +95,6 @@ export async function archiveSession(phone) {
   // Não cria mais chaves sartec:archive:*. Histórico permanece na sessão principal por 90 dias.
   console.log(`[archive] ℹ️ arquivamento automático desativado para +${phone}`);
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

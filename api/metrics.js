@@ -7,6 +7,7 @@
 // ============================================================
 
 import Redis from "ioredis";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -155,7 +156,7 @@ async function readDeniseForwardEvents(redis) {
   }
 }
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "GET") return res.status(405).json({ error: "Method Not Allowed" });
 
   const period = (req.query.period || "30d").toLowerCase().trim();
@@ -584,3 +585,6 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "Erro ao calcular métricas", detail: err.message });
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

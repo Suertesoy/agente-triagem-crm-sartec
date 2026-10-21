@@ -12,6 +12,7 @@ import {
   ensureFeedbackForResolution,
   addPendingPostSaleFeedback,
 } from "./_lib/feedback-service.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -28,7 +29,7 @@ function getRedis() {
 
 const SESSION_TTL = 60 * 60 * 24 * 90; // 90 dias — retenção mínima de histórico
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -222,3 +223,6 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: "Erro ao resolver conversa", detail: err.message });
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

@@ -25,6 +25,7 @@ import {
   resetFetchCalls,
   getFetchCalls,
   handler,
+  webhookReq,
 } from "./helpers/harness.js";
 import { getBurstRecord } from "../lib/agent-burst.js";
 
@@ -36,14 +37,14 @@ function fakeRes() {
 }
 async function sendImage(phone, opts) {
   resetFetchCalls();
-  const req = { method: "POST", body: imageWebhookBody(phone, opts) };
+  const req = webhookReq(imageWebhookBody(phone, opts));
   const res = fakeRes();
   await handler(req, res);
   return { res, calls: getFetchCalls() };
 }
 async function sendDocument(phone, opts) {
   resetFetchCalls();
-  const req = { method: "POST", body: documentWebhookBody(phone, opts) };
+  const req = webhookReq(documentWebhookBody(phone, opts));
   const res = fakeRes();
   await handler(req, res);
   return { res, calls: getFetchCalls() };

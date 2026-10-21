@@ -8,6 +8,7 @@
 
 import Redis from "ioredis";
 import { downloadMedia, getMediaExtension } from "./_lib/media-storage.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 const DENISE_PHONE = process.env.DENISE_WHATSAPP_PHONE || "5512981294546";
 const GRAPH_VERSION = "v19.0"; // mantém a mesma versão já usada por api/send.js
@@ -233,7 +234,7 @@ async function sendUploadedMedia(mediaId, media, caption, phoneNumberId, accessT
   );
 }
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method Not Allowed" });
 
   const { sourcePhone, sourceKey, historyIndex, messageId } = req.body || {};
@@ -298,3 +299,6 @@ export default async function handler(req, res) {
     forwardingNow.delete(dedupeKey);
   }
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

@@ -10,6 +10,7 @@
 
 import Redis from "ioredis";
 import { deleteMedia as r2Delete } from "./_lib/media-storage.js";
+import { withAuth } from "../lib/auth/guard.js";
 
 let redisClient = null;
 
@@ -24,7 +25,7 @@ function getRedis() {
   return redisClient;
 }
 
-export default async function handler(req, res) {
+async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
@@ -160,3 +161,6 @@ export default async function handler(req, res) {
     deletedAt:           now,
   });
 }
+
+// Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).
+export default withAuth(handler);

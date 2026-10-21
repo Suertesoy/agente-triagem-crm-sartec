@@ -18,8 +18,22 @@ process.env.WHATSAPP_PHONE_NUMBER_ID = "1234567890";
 process.env.ANTHROPIC_API_KEY        = "test-key";
 process.env.REDIS_URL                = "redis://fake";
 process.env.R2_DISABLED              = "true"; // evita chamadas reais ao S3/R2 nos testes de mídia
+// Gate S0 — segredos FALSOS, só para os testes.
+process.env.META_APP_SECRET          = "test-meta-app-secret";
+process.env.CRON_SECRET              = "test-cron-secret-0123456789";
+process.env.PANEL_SESSION_SECRET     = "test-session-secret-0123456789-abcdefghij";
 
 register(pathToFileURL(path.join(HERE, "hooks.js")).href, import.meta.url);
+
+import { createHmac } from "node:crypto";
+import { Readable } from "node:stream";
+const { hashPassword } = await import(pathToFileURL(path.join(HERE, "..", "..", "lib", "auth", "password.js")).href);
+const { createSession } = await import(pathToFileURL(path.join(HERE, "..", "..", "lib", "auth", "session.js")).href);
+const { SESSION_COOKIE_NAME } = await import(pathToFileURL(path.join(HERE, "..", "..", "lib", "auth", "config.js")).href);
+
+export const TEST_PANEL_PASSWORD = "test-panel-password";
+export const TEST_HOST = "crm.test";
+process.env.PANEL_PASSWORD_HASH = await hashPassword(TEST_PANEL_PASSWORD, { N: 1024, r: 8, p: 1 });
 
 const REPO_ROOT          = path.resolve(HERE, "..", "..");
 const WEBHOOK_URL        = pathToFileURL(path.join(REPO_ROOT, "api", "webhook.js")).href;
@@ -31,6 +45,7 @@ const METRICS_URL        = pathToFileURL(path.join(REPO_ROOT, "api", "metrics.js
 const CONVERSATIONS_URL  = pathToFileURL(path.join(REPO_ROOT, "api", "conversations.js")).href;
 const FORWARD_MEDIA_URL  = pathToFileURL(path.join(REPO_ROOT, "api", "forward-media.js")).href;
 const BURST_SWEEP_URL    = pathToFileURL(path.join(REPO_ROOT, "api", "agent-burst-sweep.js")).href;
+const AUTH_URL           = pathToFileURL(path.join(REPO_ROOT, "api", "auth.js")).href;
 
 export const { default: handler }             = await import(WEBHOOK_URL);
 export const { default: queueHandler }        = await import(QUEUE_URL);
@@ -41,11 +56,44 @@ export const { default: metricsHandler }      = await import(METRICS_URL);
 export const { default: conversationsHandler } = await import(CONVERSATIONS_URL);
 export const { default: forwardMediaHandler } = await import(FORWARD_MEDIA_URL);
 export const { default: burstSweepHandler }   = await import(BURST_SWEEP_URL);
+export const { default: authHandler }         = await import(AUTH_URL);
+export const REPO = REPO_ROOT;
 export const FakeRedis                 = (await import(pathToFileURL(path.join(HERE, "fake-ioredis.js")).href)).default;
 export const anthropicSpy              = await import(pathToFileURL(path.join(HERE, "fake-anthropic.js")).href);
 export const { S3Client: FakeS3Client } = await import(pathToFileURL(path.join(HERE, "fake-s3.js")).href);
 
 export const rawClient = new FakeRedis();
+
+// Sessão administrativa válida (registrada no Redis fake) — usada por todas as
+// chamadas às rotas protegidas do CRM nos testes de regressão.
+export async function newAuthHeaders() {
+  const { cookieValue } = await createSession(rawClient);
+  return {
+    cookie: `${SESSION_COOKIE_NAME}=${cookieValue}`,
+    host: TEST_HOST,
+    origin: `https://${TEST_HOST}`,
+  };
+}
+
+// Assinatura Meta (X-Hub-Signature-256) sobre os bytes exatos do corpo.
+export function metaSignature(rawBuffer, secret = process.env.META_APP_SECRET) {
+  return "sha256=" + createHmac("sha256", secret).update(rawBuffer).digest("hex");
+}
+
+// Requisição de webhook como a Vercel entrega com bodyParser desligado:
+// um stream com os bytes crus + headers. Assina automaticamente salvo
+// signature: null (sem header) ou uma string explícita.
+export function webhookReq(bodyOrRaw, { signature, headers = {}, method = "POST" } = {}) {
+  const raw = Buffer.isBuffer(bodyOrRaw)
+    ? bodyOrRaw
+    : Buffer.from(typeof bodyOrRaw === "string" ? bodyOrRaw : JSON.stringify(bodyOrRaw), "utf8");
+  const req = Readable.from([raw]);
+  req.method = method;
+  req.query = {};
+  req.headers = { "content-type": "application/json", ...headers };
+  if (signature !== null) req.headers["x-hub-signature-256"] = signature ?? metaSignature(raw);
+  return req;
+}
 
 const FAKE_MEDIA_URL = "https://fake-media.local/download";
 
@@ -227,7 +275,7 @@ export function documentWebhookBody(phone, {
 // esta invocação (para checar duplicidade de envio sem ruído de chamadas anteriores).
 export async function sendText(phone, text, opts) {
   resetFetchCalls();
-  const req = { method: "POST", body: textWebhookBody(phone, text, opts) };
+  const req = webhookReq(textWebhookBody(phone, text, opts));
   const res = fakeRes();
   await handler(req, res);
   return { res, calls: getFetchCalls() };
@@ -236,7 +284,7 @@ export async function sendText(phone, text, opts) {
 // Envia uma mensagem de áudio simulada pelo handler real do webhook.
 export async function sendAudio(phone, opts) {
   resetFetchCalls();
-  const req = { method: "POST", body: audioWebhookBody(phone, opts) };
+  const req = webhookReq(audioWebhookBody(phone, opts));
   const res = fakeRes();
   await handler(req, res);
   return { res, calls: getFetchCalls() };
@@ -245,7 +293,7 @@ export async function sendAudio(phone, opts) {
 // Envia um clique de Quick Reply simulado pelo handler real do webhook.
 export async function sendButton(phone, opts) {
   resetFetchCalls();
-  const req = { method: "POST", body: buttonWebhookBody(phone, opts) };
+  const req = webhookReq(buttonWebhookBody(phone, opts));
   const res = fakeRes();
   await handler(req, res);
   return { res, calls: getFetchCalls() };
@@ -254,7 +302,7 @@ export async function sendButton(phone, opts) {
 // Envia um clique em Reply Button PF/PJ simulado pelo handler real do webhook.
 export async function sendInteractiveButton(phone, opts) {
   resetFetchCalls();
-  const req = { method: "POST", body: interactiveButtonWebhookBody(phone, opts) };
+  const req = webhookReq(interactiveButtonWebhookBody(phone, opts));
   const res = fakeRes();
   await handler(req, res);
   return { res, calls: getFetchCalls() };
@@ -263,7 +311,7 @@ export async function sendInteractiveButton(phone, opts) {
 // Dispara o sweep de burst (equivalente a uma execução do Vercel Cron Job).
 export async function callBurstSweep() {
   resetFetchCalls();
-  const req = { method: "GET", headers: {} };
+  const req = { method: "GET", headers: { authorization: `Bearer ${process.env.CRON_SECRET}` } };
   const res = fakeRes();
   await burstSweepHandler(req, res);
   return { res, calls: getFetchCalls() };
@@ -272,14 +320,14 @@ export async function callBurstSweep() {
 // Chama o handler real de api/send-template.js.
 export async function callSendTemplate(body) {
   resetFetchCalls();
-  const req = { method: "POST", body };
+  const req = { method: "POST", headers: await newAuthHeaders(), body };
   const res = fakeRes();
   await sendTemplateHandler(req, res);
   return { res, calls: getFetchCalls() };
 }
 
 export async function callQueue() {
-  const req = { method: "GET" };
+  const req = { method: "GET", headers: await newAuthHeaders() };
   const res = fakeRes();
   await queueHandler(req, res);
   return res._body;
@@ -287,7 +335,7 @@ export async function callQueue() {
 
 // Chama o handler real de api/resolve.js.
 export async function callResolve(phone) {
-  const req = { method: "POST", body: { phone } };
+  const req = { method: "POST", headers: await newAuthHeaders(), body: { phone } };
   const res = fakeRes();
   await resolveHandler(req, res);
   return res._body;
@@ -295,7 +343,7 @@ export async function callResolve(phone) {
 
 // Chama o handler real de api/conversations.js.
 export async function callConversations(query = {}) {
-  const req = { method: "GET", query };
+  const req = { method: "GET", headers: await newAuthHeaders(), query };
   const res = fakeRes();
   await conversationsHandler(req, res);
   return res._body;
@@ -304,7 +352,7 @@ export async function callConversations(query = {}) {
 // Chama o handler real de api/send.js (envio humano de texto/imagem/documento/áudio).
 export async function callSend(body) {
   resetFetchCalls();
-  const req = { method: "POST", body };
+  const req = { method: "POST", headers: await newAuthHeaders(), body };
   const res = fakeRes();
   await sendHandler(req, res);
   return { res, calls: getFetchCalls() };
@@ -312,7 +360,7 @@ export async function callSend(body) {
 
 // Chama o handler real de api/metrics.js. query aceita period/customerType/attendant/category.
 export async function callMetrics(query = {}) {
-  const req = { method: "GET", query };
+  const req = { method: "GET", headers: await newAuthHeaders(), query };
   const res = fakeRes();
   await metricsHandler(req, res);
   return res._body;
@@ -321,7 +369,7 @@ export async function callMetrics(query = {}) {
 // Chama o handler real de api/forward-media.js (encaminhamento interno para Denise).
 export async function callForwardMedia(body) {
   resetFetchCalls();
-  const req = { method: "POST", body };
+  const req = { method: "POST", headers: await newAuthHeaders(), body };
   const res = fakeRes();
   await forwardMediaHandler(req, res);
   return { res, calls: getFetchCalls() };
@@ -368,3 +416,24 @@ export const PJ_CATALOG_MSG = (list = "10x Resma A4\n5x Papel contact 0,5m") =>
 
 export const SCHOOL_LIST_MSG =
   "[SITE_LISTA_ESCOLAR]\n*Lista 1 - João*\n*Escola:* Colégio X\n*Ano/Série:* 5º ano\n*Itens que quero comprar:*\n2x Caderno\n1x Estojo";
+
+// Resposta fake completa (status/json/send/setHeader) para os testes de segurança.
+export function makeRes() {
+  return {
+    _status: null,
+    _body: null,
+    _headers: {},
+    status(code) { this._status = code; return this; },
+    json(body) { this._body = body; return this; },
+    send(body) { this._body = body; return this; },
+    setHeader(name, value) { this._headers[String(name).toLowerCase()] = value; return this; },
+    getHeader(name) { return this._headers[String(name).toLowerCase()]; },
+  };
+}
+
+// Invoca qualquer handler com um req arbitrário e devolve a resposta fake.
+export async function invoke(fn, req) {
+  const res = makeRes();
+  await fn(req, res);
+  return res;
+}
