@@ -5,7 +5,8 @@
 // Pergunta a senha no terminal (sem eco) e imprime APENAS:
 //   PANEL_PASSWORD_HASH=<hash scrypt>      (o hash não revela a senha)
 //   PANEL_SESSION_SECRET=<64 hex aleatórios>
-// A senha em si nunca é impressa nem gravada. Cole os dois valores direto no
+//   CRON_SECRET=<64 hex aleatórios>          (autoriza o Vercel Cron; só crie se ainda não existir)
+// A senha em si nunca é impressa nem gravada. Cole os valores direto no
 // painel da Vercel (Settings → Environment Variables) — nunca em arquivo
 // versionado, chat ou ticket.
 import { randomBytes } from "node:crypto";
@@ -57,3 +58,5 @@ if (confirm !== password) {
 console.log("\nCopie para a Vercel (Production e Preview):\n");
 console.log(`PANEL_PASSWORD_HASH=${await hashPassword(password)}`);
 console.log(`PANEL_SESSION_SECRET=${randomBytes(32).toString("hex")}`);
+console.log(`CRON_SECRET=${randomBytes(32).toString("hex")}`);
+console.log("\n(META_APP_SECRET vem do painel da Meta: app → Configurações → Básico → Chave secreta do app.)");

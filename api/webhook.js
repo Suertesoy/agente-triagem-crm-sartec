@@ -1174,6 +1174,12 @@ async function classifyPfPjAndRespond(session, phone, textToCheck, contentForHis
     } catch { /* falha silenciosa — não bloqueia o atendimento */ }
   }
 
+  // Pedido de atendente / reclamação / urgência já na 1ª mensagem: a necessidade de humano está
+  // clara — não atrasa o encaminhamento com a pergunta PF/PJ (o humano resolve o tipo depois).
+  if (!resolvedType && (detectExplicitHumanRequest(textToCheck) || deterministicHandoffTrigger(textToCheck))) {
+    return DEFER_TO_NORMAL_FLOW;
+  }
+
   if (resolvedType === "pj") {
     addMessage(session, "user", contentForHistory, meta);
     return handlePjInstantHandoff(session, phone);

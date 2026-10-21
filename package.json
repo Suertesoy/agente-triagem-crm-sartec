@@ -9,6 +9,7 @@
     "migrate:redis-to-supabase": "node scripts/migrate-redis-to-supabase.js",
     "rescue:legacy-media": "node scripts/rescue-legacy-media-to-r2.js",
     "auth:hash-password": "node scripts/hash-panel-password.js",
+    "check:prod-env": "node scripts/check-production-env.js",
     "smoke:webhook-signature": "node scripts/smoke-webhook-signature.js",
     "diag:audio-r2-link": "node scripts/r2-audio-link-diagnostic.js"
   },

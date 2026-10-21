@@ -504,6 +504,35 @@ describe("pedido feito ANTES de clicar PF/PJ (beco sem saída)", () => {
   });
 });
 
+describe("necessidade de humano clara já na 1ª mensagem", () => {
+  test("pedido de atendente de um contato novo não passa pela pergunta PF/PJ", async () => {
+    const phone = "+5512970000070";
+    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "x", resumo: "quer falar com atendente" }));
+    const r = await sendText(phone, "Quero falar com um atendente", { msgId: "p1_1" });
+    assert.deepEqual(texts(r.calls), ["Claro! Já chamei a equipe 🤝"]);
+    assert.equal(outboundMessages(r.calls)[0].type, "text", "sem botões");
+    const card = await queueEntry(phone);
+    assert.equal(card.status, "aguardando_humano");
+    assert.equal(card.handoffReason, "pedido_humano");
+  });
+
+  test("reclamação como 1ª mensagem também vai direto ao humano, com prioridade quando há urgência", async () => {
+    const phone = "+5512970000071";
+    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "x", resumo: "pedido veio errado" }));
+    const r = await sendText(phone, "O pedido veio errado e preciso com urgência", { msgId: "p2_1" });
+    assert.deepEqual(texts(r.calls), ["Sinto muito pelo transtorno. Registrei sua solicitação com urgência e já chamei a equipe 🤝"]);
+    const card = await queueEntry(phone);
+    assert.equal(card.handoffPriority, "alta");
+    assert.deepEqual(card.tags, ["Reclamação", "Urgente"]);
+  });
+
+  test("mensagem comum de contato novo continua mostrando os botões PF/PJ", async () => {
+    const r = await sendText("+5512970000072", "Vocês têm caneta azul?", { msgId: "p3_1" });
+    assert.equal(outboundMessages(r.calls)[0].type, "interactive");
+    assert.equal(anthropicSpy.callCount, 0);
+  });
+});
+
 describe("demais caminhos de entrada", () => {
   test("áudio com reclamação transcrita → encaminha e avisa", async () => {
     const phone = "+5512970000050";
