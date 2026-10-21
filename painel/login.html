@@ -256,37 +256,49 @@
 </div>
 
 <script>
-  const PANEL_PASSWORD = "sartec2026";
+  // Se já existe sessão válida no servidor, vai direto para o painel
+  fetch("/api/auth?action=session", { cache: "no-store" })
+    .then((r) => { if (r.ok) location.replace("index.html"); })
+    .catch(() => {});
 
-  // Se já autenticado, vai direto para o painel
-  if (sessionStorage.getItem("sartec_auth") === "true") {
-    location.replace("index.html");
-  }
-
-  function doLogin(e) {
+  async function doLogin(e) {
     e.preventDefault();
     const pwd    = document.getElementById("pwd").value;
     const card   = document.getElementById("card");
     const errMsg = document.getElementById("error-msg");
     const btn    = document.getElementById("btn-login");
 
-    if (pwd === PANEL_PASSWORD) {
-      sessionStorage.setItem("sartec_auth", "true");
-      localStorage.removeItem("sartec_current_attendant");
-      btn.disabled    = true;
-      btn.textContent = "Entrando...";
-      // Fade out suave do card; em seguida exibe o loading
-      card.style.animation = "fade-out .3s ease forwards";
-      setTimeout(showLoadingScreen, 300);
-    } else {
-      // Shake + mensagem de erro
-      errMsg.textContent = "Senha incorreta. Tente novamente.";
+    function fail(message) {
+      errMsg.textContent = message;
       card.classList.remove("shake");
       void card.offsetWidth; // reflow para reiniciar a animação
       card.classList.add("shake");
       document.getElementById("pwd").value = "";
       document.getElementById("pwd").focus();
-      setTimeout(() => errMsg.textContent = "", 3000);
+      btn.disabled = false;
+      setTimeout(() => errMsg.textContent = "", 4000);
+    }
+
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/auth?action=login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pwd }),
+      });
+      if (res.ok) {
+        localStorage.removeItem("sartec_current_attendant");
+        btn.textContent = "Entrando...";
+        // Fade out suave do card; em seguida exibe o loading
+        card.style.animation = "fade-out .3s ease forwards";
+        setTimeout(showLoadingScreen, 300);
+        return;
+      }
+      if (res.status === 429) return fail("Muitas tentativas. Aguarde alguns minutos.");
+      if (res.status === 401) return fail("Senha incorreta. Tente novamente.");
+      return fail("Serviço de autenticação indisponível. Tente novamente.");
+    } catch {
+      return fail("Sem conexão. Tente novamente.");
     }
   }
 

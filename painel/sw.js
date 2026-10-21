@@ -15,7 +15,9 @@
 // disponível. Assets estáticos usam stale-while-revalidate.
 // ============================================================
 
-const CACHE_VERSION = "sartec-crm-shell-v1";
+// v2 (Gate S0): troca de versão apaga no activate os caches antigos, que
+// guardavam o login.html legado (com a senha embutida no JavaScript).
+const CACHE_VERSION = "sartec-crm-shell-v2";
 
 const SHELL_PATHS = [
   "/painel/index.html",

@@ -6436,13 +6436,114 @@
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  AUTENTICAÇÃO                                                ║
 // ╚══════════════════════════════════════════════════════════════╝
-if (sessionStorage.getItem("sartec_auth") !== "true") {
-  window.location.replace("login.html");
-  throw new Error("AUTH_REQUIRED"); // interrompe toda execução do script
-}
+// A sessão é um cookie HttpOnly emitido por /api/auth e validado no servidor
+// em TODA chamada /api/*. O frontend nunca decide sozinho que está autenticado.
+//
+// Resposta 401 (sessão expirada/revogada) em chamada /api/*:
+//  - nunca autenticado nesta carga da página → vai para o login;
+//  - já autenticado antes (ex.: aba suspensa que voltou) → abre um aviso SOBRE
+//    a tela atual para entrar de novo, sem recarregar: o que o atendente
+//    digitou e as mensagens ainda não enviadas ficam intactos. Após o login a
+//    chamada original é repetida UMA vez (o 401 garante que ela não foi
+//    processada, então repetir não duplica envio).
+(function installAuthGuard() {
+  const nativeFetch = window.fetch.bind(window);
+  let everAuthed = false;
+  let reloginPromise = null;
 
-function logout() {
-  sessionStorage.removeItem("sartec_auth");
+  function urlOf(input) {
+    try { return new URL(typeof input === "string" ? input : input.url, location.href); }
+    catch { return null; }
+  }
+  function isProtectedApi(input) {
+    const u = urlOf(input);
+    return !!u && u.origin === location.origin && u.pathname.startsWith("/api/") && u.pathname !== "/api/auth";
+  }
+  async function isUnauthenticated(res) {
+    try { return (await res.clone().json()).code === "unauthenticated"; } catch { return false; }
+  }
+
+  function goToLogin() {
+    location.replace("login.html");
+  }
+
+  function requestRelogin() {
+    if (reloginPromise) return reloginPromise;
+    reloginPromise = new Promise((resolve) => {
+      const overlay = document.createElement("div");
+      overlay.id = "session-expired-overlay";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.style.cssText = "position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(10,17,40,.82);font-family:system-ui,-apple-system,sans-serif";
+      overlay.innerHTML =
+        '<form style="background:#fff;border-radius:16px;padding:28px 24px;width:100%;max-width:360px;box-shadow:0 24px 60px rgba(0,0,0,.4)">' +
+        '<h3 style="margin:0 0 8px;color:#1a2a5e;font-size:1.1rem">Sessão expirada</h3>' +
+        '<p style="margin:0 0 16px;color:#5a6380;font-size:.88rem;line-height:1.4">Por segurança, entre novamente. O que você digitou e as mensagens ainda não enviadas continuam aqui.</p>' +
+        '<input type="password" autocomplete="current-password" placeholder="Senha de acesso" style="width:100%;box-sizing:border-box;border:1.5px solid #e2e6f0;border-radius:10px;padding:11px 14px;font-size:1rem;margin-bottom:8px">' +
+        '<div class="sx-err" style="min-height:18px;color:#cc2222;font-size:.8rem;font-weight:600;margin-bottom:8px"></div>' +
+        '<button type="submit" style="width:100%;background:#1a2a5e;color:#fff;border:none;border-radius:10px;padding:12px;font-size:.95rem;font-weight:700;cursor:pointer">Entrar</button>' +
+        '</form>';
+      document.body.appendChild(overlay);
+      const form = overlay.querySelector("form");
+      const input = overlay.querySelector("input");
+      const err = overlay.querySelector(".sx-err");
+      const btn = overlay.querySelector("button");
+      input.focus();
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        btn.disabled = true;
+        err.textContent = "";
+        try {
+          const r = await nativeFetch("/api/auth?action=login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: input.value }),
+          });
+          if (r.ok) {
+            overlay.remove();
+            reloginPromise = null;
+            resolve();
+            return;
+          }
+          err.textContent =
+            r.status === 429 ? "Muitas tentativas. Aguarde alguns minutos." :
+            r.status === 401 ? "Senha incorreta." :
+            "Serviço de autenticação indisponível. Tente novamente.";
+        } catch {
+          err.textContent = "Sem conexão. Tente novamente.";
+        }
+        input.value = "";
+        btn.disabled = false;
+        input.focus();
+      });
+    });
+    return reloginPromise;
+  }
+
+  window.fetch = async function (input, init) {
+    if (!isProtectedApi(input)) return nativeFetch(input, init);
+    const res = await nativeFetch(input, init);
+    if (res.status !== 401) {
+      if (res.ok) everAuthed = true;
+      return res;
+    }
+    if (!(await isUnauthenticated(res))) return res;
+    if (!everAuthed) { goToLogin(); return res; }
+    await requestRelogin();
+    // Request já consumido não pode ser reenviado; strings/URLs sim.
+    return typeof input === "string" || input instanceof URL ? nativeFetch(input, init) : res;
+  };
+
+  // Confere a sessão logo ao abrir (sem sessão válida → login).
+  nativeFetch("/api/auth?action=session", { cache: "no-store" })
+    .then((r) => { if (r.ok) everAuthed = true; else if (r.status === 401) goToLogin(); })
+    .catch(() => {}); // offline: o shell em cache abre; as chamadas /api tratam o erro de rede
+})();
+
+async function logout() {
+  try {
+    await fetch("/api/auth?action=logout", { method: "POST" });
+  } catch {}
   location.replace("login.html");
 }
 
