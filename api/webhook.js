@@ -15,6 +15,7 @@ import Redis from "ioredis";
 import { uploadMedia, getMediaUrl } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { scheduleBurst } from "../lib/agent-burst.js";
+import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
 
 // ============================================================
 // REDIS
@@ -2154,117 +2155,59 @@ async function runAgentCompletion(phone, session, { textToCheck = null, mediaPay
 // WEBHOOK
 // ============================================================
 
+// Vercel: o corpo chega CRU (bodyParser desligado) porque a assinatura
+// X-Hub-Signature-256 da Meta é calculada sobre os bytes originais do POST.
+// Qualquer re-serialização do JSON invalidaria a verificação.
+export const config = {
+  api: { bodyParser: false },
+};
+
 export default async function handler(req, res) {
-  if (req.method === "GET" && req.query.reset) return await handleReset(req, res);
+  // O antigo reset remoto (GET ?reset=<verify token>) foi REMOVIDO: apagava
+  // sessões do Redis protegido só pelo token de verificação da Meta. Um
+  // procedimento administrativo autenticado ficará fora desta rota.
+  if (req.method === "GET" && req.query?.reset !== undefined) {
+    console.warn("[Webhook] ⛔ tentativa de reset remoto bloqueada");
+    return res.status(410).json({ error: "Reset remoto desabilitado" });
+  }
   if (req.method === "GET")  return handleVerification(req, res);
-  if (req.method === "POST") return await handleIncomingMessage(req, res);
+  if (req.method === "POST") return await handleSignedPost(req, res);
   return res.status(405).json({ error: "Method Not Allowed" });
 }
 
-async function handleReset(req, res) {
-  const { reset, phone, hard, all, dryRun } = req.query;
-
-  // ── Autenticação obrigatória ──────────────────────────────────────────────
-  if (reset !== process.env.WHATSAPP_VERIFY_TOKEN) {
-    console.warn("[Reset] ❌ Token inválido");
-    return res.status(403).json({ error: "Forbidden" });
+// Valida X-Hub-Signature-256 sobre o corpo cru e só então faz o parse.
+// Sem App Secret configurado, sem assinatura ou com assinatura inválida: não processa.
+async function handleSignedPost(req, res) {
+  const appSecret = process.env.META_APP_SECRET;
+  if (!appSecret) {
+    console.error("[Webhook] ❌ META_APP_SECRET não configurado — POST rejeitado");
+    return res.status(503).json({ error: "Webhook não configurado" });
   }
 
-  const redis     = getRedis();
-  const isDryRun  = dryRun === "1" || dryRun === "true";
-
-  // ── Opção 1: reset por número ─────────────────────────────────────────────
-  if (phone && !all) {
-    try {
-      const sessionKey = `sartec:${phone}`;
-      const contactKey = `sartec:contact:${phone}`;
-
-      // Buscar archives do número
-      const archiveKeys = [];
-      let cursor = "0";
-      do {
-        const [nextCursor, found] = await redis.scan(
-          cursor, "MATCH", `sartec:archive:${phone}:*`, "COUNT", 100
-        );
-        cursor = nextCursor;
-        archiveKeys.push(...found);
-      } while (cursor !== "0");
-
-      const keysToDelete = [sessionKey, ...archiveKeys];
-      if (hard === "1") keysToDelete.push(contactKey);
-
-      if (isDryRun) {
-        return res.status(200).json({ dryRun: true, phone, hard: hard === "1", keysToDelete, count: keysToDelete.length });
-      }
-
-      const deleted = [];
-      for (const key of keysToDelete) {
-        const n = await redis.del(key);
-        if (n > 0) deleted.push(key);
-      }
-      console.log(`[Reset] ✅ +${phone}: ${deleted.length} chave(s) removida(s)`);
-      return res.status(200).json({ ok: true, phone, deleted, count: deleted.length });
-
-    } catch (err) {
-      console.error("[Reset/phone] ❌", err.message);
-      return res.status(500).json({ error: "Erro ao resetar número", detail: err.message });
+  let rawBody;
+  try {
+    rawBody = await readRawBody(req);
+  } catch (err) {
+    if (err instanceof RawBodyError && err.code === "too_large") {
+      return res.status(413).json({ error: "Payload grande demais" });
     }
+    console.error("[Webhook] ❌ corpo cru indisponível:", err.message);
+    return res.status(500).json({ error: "Falha ao ler o corpo da requisição" });
   }
 
-  // ── Opção 2: reset geral de todos os dados sartec:* ───────────────────────
-  if (all === "1") {
-    try {
-      const allKeys = [];
-      let cursor = "0";
-      do {
-        const [nextCursor, found] = await redis.scan(cursor, "MATCH", "sartec:*", "COUNT", 200);
-        cursor = nextCursor;
-        allKeys.push(...found);
-      } while (cursor !== "0");
-
-      const sessions = allKeys.filter(k => !k.includes(":archive:") && !k.includes(":contact:"));
-      const archives = allKeys.filter(k => k.includes(":archive:"));
-      const contacts = allKeys.filter(k => k.includes(":contact:"));
-
-      if (isDryRun) {
-        console.log(`[Reset] 🔍 Dry-run all: ${allKeys.length} chave(s)`);
-        return res.status(200).json({
-          dryRun: true, total: allKeys.length,
-          sessions: { count: sessions.length, sample: sessions.slice(0, 30) },
-          archives: { count: archives.length, sample: archives.slice(0, 10) },
-          contacts: { count: contacts.length, sample: contacts.slice(0, 10) },
-          ...(sessions.length > 30 && { note: `... e mais ${sessions.length - 30} sessões omitidas` }),
-        });
-      }
-
-      if (allKeys.length === 0) {
-        return res.status(200).json({ ok: true, deleted: 0, message: "Nada a apagar — Redis já está vazio no namespace sartec:" });
-      }
-
-      const pipeline = redis.pipeline();
-      for (const key of allKeys) pipeline.del(key);
-      await pipeline.exec();
-
-      console.log(`[Reset] ✅ Geral: ${allKeys.length} chave(s) | sessões=${sessions.length} archives=${archives.length} contatos=${contacts.length}`);
-      return res.status(200).json({ ok: true, deleted: allKeys.length, breakdown: { sessions: sessions.length, archives: archives.length, contacts: contacts.length } });
-
-    } catch (err) {
-      console.error("[Reset/all] ❌", err.message);
-      return res.status(500).json({ error: "Erro ao executar reset geral", detail: err.message });
-    }
+  const signature = req.headers?.["x-hub-signature-256"] ?? req.headers?.["X-Hub-Signature-256"];
+  if (!verifyMetaSignature(rawBody, signature, appSecret)) {
+    console.warn(`[Webhook] ⛔ assinatura ${signature ? "inválida" : "ausente"} — POST rejeitado`);
+    return res.status(401).json({ error: "Invalid signature" });
   }
 
-  // ── Parâmetros inválidos — mostrar uso ─────────────────────────────────────
-  return res.status(400).json({
-    error: "Parâmetros inválidos",
-    usage: {
-      "reset simples":   "GET /api/webhook?reset=TOKEN&phone=+55NUMERO",
-      "reset hard":      "GET /api/webhook?reset=TOKEN&phone=+55NUMERO&hard=1",
-      "dry-run número":  "GET /api/webhook?reset=TOKEN&phone=+55NUMERO&hard=1&dryRun=1",
-      "dry-run geral":   "GET /api/webhook?reset=TOKEN&all=1&dryRun=1",
-      "reset geral":     "GET /api/webhook?reset=TOKEN&all=1  (CUIDADO)",
-    },
-  });
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    return res.status(400).json({ error: "JSON inválido" });
+  }
+  return await handleIncomingMessage(req, res, parsed);
 }
 
 // ============================================================
@@ -2584,8 +2527,7 @@ function handleVerification(req, res) {
   return res.status(403).json({ error: "Forbidden" });
 }
 
-async function handleIncomingMessage(req, res) {
-  const body = req.body;
+async function handleIncomingMessage(req, res, body = req.body) {
 
   if (body?.object !== "whatsapp_business_account") {
     return res.status(200).send("EVENT_RECEIVED");
