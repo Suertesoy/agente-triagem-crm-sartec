@@ -8,11 +8,11 @@
 // resposta a runAgentCompletion() (api/webhook.js), a mesma função usada
 // para a resposta imediata (ex.: dúvida operacional PF pós-handoff).
 //
-// Segurança: se CRON_SECRET estiver configurado no projeto Vercel, exige o
-// header Authorization: Bearer <CRON_SECRET> — enviado automaticamente pelo
-// Vercel em toda invocação de cron (ver docs oficiais de Cron Jobs). Sem a
-// env var configurada, o endpoint aceita chamadas sem header (necessário
-// para os testes de integração chamarem o handler diretamente).
+// Segurança: exige SEMPRE o header Authorization: Bearer <CRON_SECRET> —
+// enviado automaticamente pelo Vercel em toda invocação de cron quando a env
+// var CRON_SECRET existe no projeto (docs oficiais de Cron Jobs). Falha
+// fechada: sem CRON_SECRET configurado (>= 16 caracteres) o endpoint responde
+// 503 e NÃO executa — nunca roda anonimamente.
 // ============================================================
 
 import {
@@ -21,14 +21,8 @@ import {
   clearBurst,
 } from "../lib/agent-burst.js";
 import { withSessionLock } from "../lib/redis-lock.js";
+import { cronAuthStatus } from "../lib/auth/guard.js";
 import { getRedis, loadSession, runAgentCompletion, sendTextMessage } from "./webhook.js";
-
-function isAuthorized(req) {
-  const secret = process.env.CRON_SECRET;
-  if (!secret) return true; // sem secret configurado — não bloqueia (ver nota acima)
-  const header = req.headers?.authorization || req.headers?.Authorization;
-  return header === `Bearer ${secret}`;
-}
 
 /**
  * Processa um único telefone com burst pendente. Sempre roda por baixo do
@@ -62,7 +56,12 @@ export default async function handler(req, res) {
   if (req.method !== "GET" && req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }
-  if (!isAuthorized(req)) {
+  const auth = cronAuthStatus(req);
+  if (auth === "unconfigured") {
+    console.error("[BurstSweep] ❌ CRON_SECRET ausente/curto — execução bloqueada");
+    return res.status(503).json({ error: "Cron não configurado" });
+  }
+  if (auth !== "ok") {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
