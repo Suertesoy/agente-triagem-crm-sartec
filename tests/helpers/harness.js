@@ -437,3 +437,20 @@ export async function invoke(fn, req) {
   await fn(req, res);
   return res;
 }
+
+// Entrega qualquer payload de webhook (assinado) ao handler real.
+// Retorna { res, calls } — calls = só as chamadas de fetch desta invocação.
+export async function postWebhook(body, opts) {
+  resetFetchCalls();
+  const res = makeRes();
+  await handler(webhookReq(body, opts), res);
+  return { res, calls: getFetchCalls() };
+}
+
+// Mensagens enviadas ao cliente (Graph API /messages) nas chamadas dadas, já parseadas.
+export function outboundMessages(calls) {
+  return calls
+    .filter((c) => String(c.url).includes("/messages"))
+    .map((c) => { try { return JSON.parse(c.opts.body); } catch { return null; } })
+    .filter(Boolean);
+}

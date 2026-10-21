@@ -6,6 +6,7 @@
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
 
 let redisClient = null;
 
@@ -67,10 +68,19 @@ async function handler(req, res) {
       ) {
         session.status     = "aguardando_humano";
         session.resolvedAt = null;
+        session.triageVisible = false;
+        recordEvent(session, "reopened", {
+          actor: ACTORS.panel(req),
+          reason: "panel_status_change",
+          from: prevStatus,
+          to: "aguardando_humano",
+          pipelineStatus,
+        });
         console.log(`[update-status] 🔄 Reabertura: +${phone}`);
       }
 
       await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      flushEvents(phone, session);
       savedSession = session;
     });
 

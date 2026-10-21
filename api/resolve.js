@@ -13,6 +13,7 @@ import {
   addPendingPostSaleFeedback,
 } from "./_lib/feedback-service.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
 
 let redisClient = null;
 
@@ -68,8 +69,17 @@ async function handler(req, res) {
       if (!wasAlreadyResolved) {
         session.resolvedAt = new Date().toISOString();
       }
+      const prevStatus = session.status || null;
       session.status = "resolvido";
+      session.triageVisible = false;
       resolvedAt      = session.resolvedAt;
+      // Trilha: transição real × repetição (antes os dois eram indistinguíveis no log).
+      recordEvent(session, wasAlreadyResolved ? "resolve_noop" : "resolved", {
+        actor: ACTORS.panel(req),
+        from: prevStatus,
+        to: "resolvido",
+        pipelineStatus: session.pipelineStatus || null,
+      });
 
       if (!wasAlreadyResolved) {
         // Nova transição para resolvido: se for uma venda elegível, gera um
@@ -124,6 +134,7 @@ async function handler(req, res) {
         : [];
 
       await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      flushEvents(phone, session);
     });
 
     if (notFound) return res.status(404).json({ error: "Conversa não encontrada" });

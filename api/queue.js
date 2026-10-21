@@ -1,11 +1,18 @@
 // ============================================================
 // Sartec Papelaria — Fila de atendimento humano
 // GET /api/queue
-// Retorna: aguardando_humano + resolvido + triagem_incompleta
+// Retorna: aguardando_humano + resolvido + triagem_incompleta + em_triagem
+//
+// SOMENTE LEITURA: este GET nunca grava no Redis. A marcação persistida de
+// "triagem_incompleta" é feita pelo cron (api/agent-burst-sweep.js), por baixo
+// do lock da sessão; aqui ela é apenas DERIVADA para exibição. (Antes o GET
+// regravava sessões inteiras do snapshot do MGET, sem lock, podendo sobrescrever
+// uma mensagem que chegasse entre a leitura e a escrita.)
 // ============================================================
 
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
+import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
 
 let redisClient = null;
 
@@ -20,8 +27,8 @@ function getRedis() {
   return redisClient;
 }
 
-const SESSION_TTL = 60 * 60 * 24 * 90; // 90 dias — retenção mínima de histórico
-const INATIVO_MS  = 15 * 60 * 1000;  // 15min sem atividade — triagem sem resposta cai para pendente no CRM
+const INATIVO_MS  = 5 * 60 * 1000;   // 5min sem atividade — triagem sem resposta vira "Solicitação incompleta"
+const SWEEP_STALE_S = 180;           // sweep sem batimento há mais que isto = cron parado
 
 // ── Gera resumo operacional derivado do histórico (sem chamar IA) ────────────
 const _QUEUE_USELESS = /^(olá?|ola|oi+|hey|hi|bom\s+dia|boa\s+tarde|boa\s+noite|jurídica|juridica|pessoa\s+jurídica|pessoa\s+juridica|ainda\s+não|ainda\s+nao|só|so|somente\s+isso|ok|obrigad|valeu|sim|não|nao|pode|certo|entendi|por\s+favor)[\s!.,?]*$/i;
@@ -169,6 +176,30 @@ function computeWindowInfo(session) {
     conversationWindowStatus: "closed", windowRemainingMs: 0 };
 }
 
+// Batimento do cron do burst: o painel avisa quando ele para (ficou 47 dias parado sem ninguém ver).
+async function readSweepHealth(redis, now) {
+  const unknown = { lastSweepAt: null, ageSeconds: null, stale: true };
+  try {
+    const rawBeat = await redis.get("crm-health:lastSweep");
+    if (!rawBeat) return unknown;
+    const beat = JSON.parse(rawBeat);
+    const ageSeconds = Math.max(0, Math.round((now - beat.at) / 1000));
+    return { lastSweepAt: new Date(beat.at).toISOString(), ageSeconds, stale: ageSeconds > SWEEP_STALE_S };
+  } catch {
+    return unknown;
+  }
+}
+
+// Selos exibidos no card: motivo do encaminhamento, urgência e retorno de cliente.
+function buildTags(session) {
+  const tags = [];
+  const reasonLabel = HANDOFF_REASON_LABELS[session.handoffReason] || "";
+  if (reasonLabel) tags.push(reasonLabel);
+  if (session.handoffPriority === "alta" && session.handoffReason !== "urgencia") tags.push("Urgente");
+  if (session.returning) tags.push("Retorno");
+  return tags;
+}
+
 async function handler(req, res) {
   if (req.method !== "GET") {
     return res.status(405).json({ error: "Method Not Allowed" });
@@ -193,12 +224,11 @@ async function handler(req, res) {
       ));
     } while (cursor !== "0");
 
-    if (!allKeys.length) return res.status(200).json({ conversations: [] });
+    if (!allKeys.length) return res.status(200).json({ conversations: [], sweepHealth: await readSweepHealth(redis, Date.now()) });
 
     const values = await redis.mget(...allKeys);
 
     const conversations = [];
-    const toUpdate = []; // sessões que precisam ser marcadas lazily
 
     const now = Date.now();
 
@@ -212,24 +242,24 @@ async function handler(req, res) {
       const phone      = allKeys[i].replace("sartec:", "");
       const status     = session.status || "ativo";
 
-      // ── Marcação lazy de triagem_incompleta ──
-      // Sessões ativas (sem handoff, sem resolução) paradas há >15min
+      // ── Estado de exibição (derivado, nunca gravado aqui) ──
+      //  • triagem_incompleta: ativa, sem handoff, parada há > 5min (o cron persiste a marcação);
+      //  • em_triagem: triagem em andamento já com pedido do cliente — visível no Kanban.
+      let finalStatus = status;
       if (status === "ativo" && !session.handoffDone) {
         const lastAct = session.lastActivityAt
           ? new Date(session.lastActivityAt).getTime()
           : null;
-        if (lastAct && (now - lastAct) > INATIVO_MS) {
-          session.status = "triagem_incompleta";
-          toUpdate.push({ key: allKeys[i], session });
-        }
+        if (lastAct && (now - lastAct) > INATIVO_MS) finalStatus = "triagem_incompleta";
+        else if (session.triageVisible) finalStatus = "em_triagem";
       }
 
-      // Inclui no pipeline: handoff pendente, resolvidos e triagem incompleta
-      const finalStatus = session.status || "ativo";
+      // Inclui no pipeline: handoff pendente, resolvidos e triagem (em andamento ou incompleta)
       if (
         finalStatus !== "aguardando_humano" &&
         finalStatus !== "resolvido" &&
-        finalStatus !== "triagem_incompleta"
+        finalStatus !== "triagem_incompleta" &&
+        finalStatus !== "em_triagem"
       ) continue;
 
       const lastUserMsg = [...(session.history || [])]
@@ -260,6 +290,12 @@ async function handler(req, res) {
         status:              finalStatus,
         handoffAt:      session.handoffAt       || null,
         resolvedAt:     session.resolvedAt      || null,
+        handoffReason:       session.handoffReason   || null,
+        handoffPriority:     session.handoffPriority || null,
+        agentSummary:        session.agentSummary    || null,
+        returning:           Boolean(session.returning),
+        triageStartedAt:     session.triageStartedAt || null,
+        tags:                buildTags(session),
         cardTitle:           session.cardTitle       || "",
         operationalSummary:  buildOperationalSummary(session),
         operationalDetails:  buildOperationalDetails(session),
@@ -287,15 +323,6 @@ async function handler(req, res) {
       });
     }
 
-    // Persiste marcações lazy em background (sem await para não atrasar resposta)
-    if (toUpdate.length) {
-      Promise.all(
-        toUpdate.map(({ key, session }) =>
-          redis.set(key, JSON.stringify(session), "EX", SESSION_TTL)
-        )
-      ).catch((err) => console.error("[queue/lazy] ❌", err.message));
-    }
-
     // Mais antigos aparecem primeiro dentro de cada coluna
     conversations.sort((a, b) => {
       if (!a.handoffAt) return 1;
@@ -309,7 +336,7 @@ async function handler(req, res) {
       if (rawOrder) pipelineOrder = JSON.parse(rawOrder);
     } catch {}
 
-    return res.status(200).json({ conversations, pipelineOrder });
+    return res.status(200).json({ conversations, pipelineOrder, sweepHealth: await readSweepHealth(redis, now) });
   } catch (err) {
     console.error("[queue] ❌", err.message);
     return res.status(500).json({ error: "Erro ao carregar fila", detail: err.message });

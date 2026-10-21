@@ -30,6 +30,7 @@ import {
   remuxFragmentedMp4,
 } from "../lib/audio-remux.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
 
 let redisClient = null;
 
@@ -221,7 +222,7 @@ async function sendText(req, res, body, PHONE_NUMBER_ID, ACCESS_TOKEN) {
   };
   if (replyToMessageId) historyEntry.replyToMsgId = replyToMessageId;
 
-  const textSaved = await saveToHistory(to, historyEntry);
+  const textSaved = await saveToHistory(to, historyEntry, ACTORS.panel(req));
   if (!textSaved) console.warn(`[send/text] ⚠️ Mensagem entregue à Meta mas não persistida no Redis (+${to})`);
 
   return res.status(200).json({ success: true, historyPersisted: textSaved });
@@ -319,7 +320,7 @@ async function sendImage(req, res, body, PHONE_NUMBER_ID, ACCESS_TOKEN) {
     imgEntry.mediaStorageFailed   = true;
   }
   if (replyToMessageId) imgEntry.replyToMsgId = replyToMessageId;
-  const imgSaved = await saveToHistory(to, imgEntry);
+  const imgSaved = await saveToHistory(to, imgEntry, ACTORS.panel(req));
   if (!imgSaved) console.warn(`[send/image] ⚠️ Mensagem entregue à Meta mas não persistida no Redis (+${to})`);
 
   return res.status(200).json({ success: true, historyPersisted: imgSaved });
@@ -423,7 +424,7 @@ async function sendDocument(req, res, body, PHONE_NUMBER_ID, ACCESS_TOKEN) {
     docEntry.mediaStorageFailed   = true;
   }
   if (replyToMessageId) docEntry.replyToMsgId = replyToMessageId;
-  const docSaved = await saveToHistory(to, docEntry);
+  const docSaved = await saveToHistory(to, docEntry, ACTORS.panel(req));
   if (!docSaved) console.warn(`[send/document] ⚠️ Documento entregue à Meta mas não persistido no Redis (+${to})`);
 
   return res.status(200).json({ success: true, historyPersisted: docSaved });
@@ -586,7 +587,7 @@ async function sendAudio(req, res, body, PHONE_NUMBER_ID, ACCESS_TOKEN) {
     deliveryStatusAt:     new Date().toISOString(),
   };
   if (replyToMessageId) audioEntry.replyToMsgId = replyToMessageId;
-  const audioSaved = await saveToHistory(to, audioEntry);
+  const audioSaved = await saveToHistory(to, audioEntry, ACTORS.panel(req));
   if (!audioSaved) console.warn(`[send/audio] ⚠️ Áudio entregue à Meta mas não persistido no Redis (+${to})`);
 
   return res.status(200).json({ success: true, historyPersisted: audioSaved });
@@ -615,7 +616,7 @@ async function applyPendingStatusIfExists(redis, metaMessageId, historyEntry) {
 
 // ── Salvar no Redis ───────────────────────────────────────
 // Retorna true se persistiu com sucesso, false se falhou (ex: OOM)
-async function saveToHistory(phone, message) {
+async function saveToHistory(phone, message, actor = null) {
   try {
     const redis = getRedis();
     let saved = false;
@@ -638,6 +639,18 @@ async function saveToHistory(phone, message) {
       // Mensagem humana via CRM: marca tomada de controle para silenciar o bot.
       // Não altera lastUserMessageAt/windowExpiresAt — janela de 24h é do cliente.
       if (message.sentByHuman) {
+        const alreadyQueued = session.handoffDone && session.status === "aguardando_humano";
+        const wasResolved   = session.status === "resolvido";
+        // Trilha: o humano entrou antes de o bot encaminhar? É a primeira resposta humana do ciclo?
+        // (O ator é a sessão de login compartilhada — attendantId do corpo não é prova de identidade.)
+        if (!alreadyQueued && !wasResolved) {
+          recordEvent(session, "handoff_by_human", { actor, from: session.status || null, to: "aguardando_humano" });
+        }
+        if (!session.firstHumanReplyAt) {
+          session.firstHumanReplyAt = now;
+          recordEvent(session, "human_first_reply", { actor });
+        }
+        session.triageVisible        = false;
         session.handoffDone          = true;
         session.postHandoffReplySent = true;
         if (!session.handoffAt) session.handoffAt = now;
@@ -660,6 +673,7 @@ async function saveToHistory(phone, message) {
       }
 
       await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      flushEvents(phone, session);
       saved = true;
     });
     return saved;

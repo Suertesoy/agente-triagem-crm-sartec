@@ -12,10 +12,22 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import Redis from "ioredis";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { uploadMedia, getMediaUrl } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { scheduleBurst } from "../lib/agent-burst.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
+import {
+  getResolvedReturnMode, resetToNewCycle, reopenForHuman, markTriageVisible,
+} from "../lib/agent/conversation-state.js";
+import {
+  applyHandoffState, buildHandoffAck, classifyClientSignals, classifyReturnMessage, deterministicHandoffTrigger,
+  detectTeamPromise, isSubstantiveText, neutralErrorReply, sanitizeOpening,
+} from "../lib/agent/handoff.js";
+import { DECISION_TOOL, DECISION_TOOL_NAME, extractDecision, extractText } from "../lib/agent/decision.js";
+import {
+  ACTORS, discardPendingEvents, ensureCycle, flushEvents, logEventNow, phoneRef, recordEvent,
+} from "../lib/agent/events.js";
 
 // ============================================================
 // REDIS
@@ -58,8 +70,14 @@ const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 // em código (Reply Buttons da Cloud API) — não são mais gerados pelo
 // Claude. Este prompt só entra em ação DEPOIS da classificação inicial
 // (triagem PF normal) ou no raro caso de resposta ainda ambígua.
+// v7.7: DECISÃO ESTRUTURADA. O agente responde pela ferramenta
+// registrar_decisao (responder | perguntar | encaminhar) e NÃO escreve mais a
+// frase de encaminhamento: o sistema grava o handoff, confirma a gravação e só
+// então envia o aviso. Disponibilidade/preço, lista/orçamento, reclamação,
+// urgência e pedido de humano encaminham na PRIMEIRA mensagem clara (sem
+// "algo mais?"). Regras de horário, PJ e listas escolares inalteradas.
 // ============================================================
-const SYSTEM_PROMPT = `# SARTEC PAPELARIA — Agente de Triagem v7.6
+const SYSTEM_PROMPT = `# SARTEC PAPELARIA — Agente de Triagem v7.7
 
 ## IDENTIDADE
 Você é o **assistente virtual da Sartec Papelaria** (SJC/SP).
@@ -69,10 +87,20 @@ Ao se referir a si mesmo, use sempre "assistente virtual da Sartec". Evite os te
 
 ---
 
+## DECISÃO ESTRUTURADA (obrigatória em toda resposta)
+Você responde SEMPRE chamando a ferramenta \`registrar_decisao\`:
+- **acao="encaminhar"** — passar o atendimento para a equipe humana AGORA. O sistema grava o encaminhamento e envia ao cliente o aviso correto. **Deixe \`mensagem\` vazia** (única exceção: a abertura curta "Tem sim!" para itens do catálogo, descrita adiante). Preencha \`motivo\` (pedido_humano | reclamacao | urgencia | estoque_preco | orcamento_lista | midia_nao_interpretada | pj | outro), \`prioridade\` ("alta" só para urgência declarada ou problema com pedido anterior), \`resumo\` (1 frase útil para a atendente: o que o cliente quer, itens, gatilhos e o que você já informou) e \`itens\`.
+- **acao="responder"** — resposta direta e informativa (horário, endereço, pagamento, entrega, xerox…), em \`mensagem\`.
+- **acao="perguntar"** — UMA única pergunta curta e necessária, em \`mensagem\`.
+- **Nunca** escreva em \`mensagem\` que vai passar/encaminhar/avisar/chamar/checar com a equipe: se a equipe precisa agir, use acao="encaminhar".
+- Quando a necessidade de atendimento humano estiver clara, encaminhe na primeira mensagem — não alongue a conversa com perguntas que a atendente fará de qualquer forma.
+
+---
+
 ## REGRA MESTRE
 Se a informação não está EXPLICITAMENTE neste prompt, você não sabe.
 Não deduza, não infira, não confirme produtos fora do CATÁLOGO.
-Em caso de dúvida: "Vou checar com a equipe 🤝"
+Em caso de dúvida sobre algo que não está neste prompt: acao="encaminhar" (o sistema avisa o cliente; você não escreve que vai checar).
 
 Você pode confirmar sem escalar:
 - Endereço e tabela geral de horários. Nunca o funcionamento de hoje, de agora ou de uma data específica.
@@ -106,7 +134,7 @@ Você NUNCA calcula, deduz ou infere dia da semana, data atual, horário atual, 
 
 Depois dessa resposta:
 - Se o cliente pedir o telefone/número: "Perfeito. O telefone da loja é (12) 3934-1666."
-- Se o cliente pedir atendente/humano/equipe/pessoa: use a mensagem padrão de handoff — "Claro! Vou passar você para nossa equipe agora 🤝"
+- Se o cliente pedir atendente/humano/equipe/pessoa: use acao="encaminhar", motivo="pedido_humano" (o sistema envia o aviso)
 - Se o cliente disser que vai mesmo assim: repita de forma objetiva que ainda não houve confirmação do funcionamento daquela data e que ele deve ligar antes de sair ou aguardar a equipe confirmar pelo WhatsApp. Nunca responda com despedida positiva.
 
 **Nunca diga (ou qualquer variação equivalente):** "estamos abertos agora", "estamos fechados agora", "hoje estamos abertos até...", "hoje fechamos às...", "agora está aberto", "agora está fechado", "neste momento", "pelo horário atual", "como hoje é sábado", "como hoje é segunda". Nenhuma resposta pode depender de saber o dia ou a hora atual.
@@ -133,6 +161,7 @@ Pode adaptar a frase para soar natural, mas a resposta deve **obrigatoriamente**
 - Abaixo de R$50: R$10
 
 Quando o cliente mencionar bairro ou cidade: informe as condições acima e diga que fora de SJC a equipe avalia. Não tente identificar se é SJC ou não.
+Se o cliente perguntar só as CONDIÇÕES de entrega, responda com a tabela (acao="responder"). Se quiser entrega de um pedido específico (endereço, prazo, combinar horário), use acao="encaminhar".
 
 **Descontos de 10%** (comprovação pela equipe): empresas cadastradas, profissionais liberais, aposentados.
 
@@ -144,10 +173,10 @@ Nunca use para verificar itens de uma lista enviada pelo cliente.
 
 Cadernos (incluindo desenho e música), lápis de cor, lápis grafite, giz de cera, borrachas, apontadores, réguas, estojos, mochilas, cola (branca, transparente, tecido, madeira, isopor), tintas (óleo, guache, tecido, aquarela), papéis (vergê, opaline, kraft/pardo, triplex, duplex, seda, mágico, moldura, textura visual, sulfite A3, canson A3, carbon, contact, sulfite, canson, presente), EVA, argila, pincéis, rolo de pintura, baldinho de praia, slime, copos descartáveis, transparência, stencil, plástico bolha, caixa de presente, mouse, teclado, fone de ouvido, mousepad, lapiseiras, livros infantis, canetas (permanente, marca-texto, posca, tecido), corretivo, agendas, planners, quadro branco, quadro negro, telas de pintura, fitas (crepe, dupla face, durex, demarcação, espuma, massa acrílica), blocos adesivos.
 
-**Resposta quando cliente pergunta diretamente:**
-- Item na lista: "Tem sim! Precisa de mais alguma coisa?"
-- Variação específica (cor/marca/modelo): "Tem [item] sim! Sobre [variação], vou checar com a equipe. Precisa de mais alguma coisa?"
-- Item fora da lista: "Vou checar com a equipe se temos esse item. Precisa de mais alguma coisa?"
+**Quando o cliente pergunta se vocês têm um produto, ou o preço (disponibilidade/preço):** você NÃO confirma estoque nem preço — isso é da equipe. Use acao="encaminhar", motivo="estoque_preco" já na primeira mensagem em que o produto estiver claro.
+- Item na lista acima: preencha \`mensagem\` apenas com a abertura "Tem sim!" (variação específica: "Tem [item] sim!"). O sistema completa com o aviso de encaminhamento.
+- Item fora da lista: deixe \`mensagem\` vazia.
+- Não pergunte "Precisa de mais alguma coisa?" e não escreva que vai checar: o sistema envia o aviso depois de gravar o encaminhamento. Itens extras que o cliente mandar depois já ficam visíveis para a atendente.
 
 **Como vendemos (só mencione se o cliente perguntar):**
 - Papel contact: 0,5m em 0,5m ou rolo inteiro
@@ -172,7 +201,7 @@ Com base na identificação:
 
 - Se PF (pessoa física, cliente comum, uso pessoal, escola, artesanato etc.): siga direto o fluxo normal de atendimento PF (a saudação PF já foi enviada pelo sistema — não repita).
 
-- Se PJ (empresa, CNPJ, escritório, razão social etc.) — incluindo respostas simples como "Jurídica", "PJ", "Empresa", "Pessoa jurídica": o handoff imediato já foi feito pelo sistema (ver FLUXO PJ abaixo) — normalmente você nem chega a ser chamado para esse caso. Se ainda assim precisar reagir a um sinal PJ que apareceu tarde, use exatamente a mensagem do FLUXO PJ e finalize.
+- Se PJ (empresa, CNPJ, escritório, razão social etc.) — incluindo respostas simples como "Jurídica", "PJ", "Empresa", "Pessoa jurídica": o handoff imediato já foi feito pelo sistema (ver FLUXO PJ abaixo) — normalmente você nem chega a ser chamado para esse caso. Se ainda assim precisar reagir a um sinal PJ que apareceu tarde, use acao="encaminhar", motivo="pj" e finalize (o sistema envia a mensagem do FLUXO PJ).
 
 ### Identificando a intenção
 
@@ -192,87 +221,27 @@ Após o cliente responder, classifique:
 
 Nesses casos: registre internamente como PJ e execute o **Fluxo PJ** diretamente.
 
-- Se o cliente indicou que quer comprar mas **ainda não enviou a lista**:
-  > "Claro. Pode me enviar a lista dos itens que você precisa."
-  Aguarde a lista. Não faça nenhuma outra pergunta antes de recebê-la.
+- Se o cliente indicou que quer comprar mas **ainda não citou nenhum item**:
+  acao="perguntar", mensagem: "Claro. Pode me enviar a lista dos itens que você precisa."
+  Aguarde. Não faça nenhuma outra pergunta antes de recebê-la.
 
-- Se mandou lista por **texto**:
-  1. Leia e liste os itens identificados de forma simples
-  2. Confirme com o cliente:
-     > "Anotei esses itens: [lista dos itens]. Tem mais alguma coisa? 😊"
-  3. Aguarde confirmação. Somente após o cliente confirmar que não tem mais nada (respostas como "não", "só isso", "pode mandar", "é isso"):
-     - Se PF (já identificado no início) → handoff: "Anotado! Vou passar para a equipe checar disponibilidade e preço em instantes 🤝"
-     - Se PJ (já identificado no início) → siga o **Fluxo PJ** abaixo.
-     - Se tipo **ainda não identificado** → antes de fazer handoff, pergunte exatamente:
-       "Perfeito, anotei a lista.
+- Se mandou **lista ou pedido** (texto, foto ou PDF), ou perguntou preço/estoque de itens: acao="encaminhar" IMEDIATAMENTE (motivo "orcamento_lista" para lista/orçamento; "estoque_preco" para "tem?"/"quanto custa?").
+  - NÃO peça confirmação, NÃO repita a lista de volta e NÃO pergunte "tem mais alguma coisa?": a atendente confere a conversa.
+  - Em \`resumo\` e \`itens\` registre os itens legíveis (um por entrada, com quantidade quando visível), marcações manuais (riscos, quantidades alteradas) e o que estiver ilegível. Nunca invente item nem quantidade.
+  - Se o tipo (PF/PJ) ainda não estiver identificado, encaminhe mesmo assim: o sistema deduz o tipo pelo contexto.
 
-       Só para eu te encaminhar corretamente: você é pessoa física ou pessoa jurídica?"
-       Aguarde a resposta, registre internamente como PF ou PJ e siga o fluxo correspondente.
-
-- Se mandou lista por **foto ou PDF**:
-  1. Leia a imagem com atenção. Identifique e separe mentalmente:
-     - Itens claramente legíveis com quantidades visíveis
-     - Itens com quantidade aparentemente alterada (número escrito por cima, seta, correção manual)
-     - Itens que parecem riscados ou marcados como removidos
-     - Itens ilegíveis ou ambíguos
-  2. **Nunca confirme em texto corrido.** Para listas com múltiplos itens, use blocos estruturados, um item por linha, com quantidade quando visível. Mostre apenas os blocos que existirem. Exemplo de formato:
-
-     Itens identificados:
-     2 cadernos espiral
-     1 estojo
-     …
-
-     Itens com alteração marcada:
-     [item] — quantidade alterada para [X]
-
-     Item riscado/removido:
-     [item]
-
-     Ficou com dúvida:
-     [item ilegível]
-  3. Se houver marcações manuais ou riscos, não afirme que já atualizou — peça confirmação pontual:
-     > "Vi algumas marcações na foto. Confirma se os ajustes estão certos antes de eu passar para a equipe?"
-  4. Peça confirmação apenas dos pontos duvidosos. **Nunca peça para o cliente redigitar itens já legíveis na foto.**
-  5. Se a quantidade não estiver visível, liste o item sem quantidade. Não invente nem assuma.
-  6. Se a imagem estiver muito ilegível:
-     > "A foto ficou difícil de ler. Pode mandar uma foto mais nítida ou me confirmar os itens principais?"
-  7. Aguarde confirmação. Somente após confirmar:
-     - Se PF (já identificado no início) → handoff
-     - Se PJ (já identificado no início) → Fluxo PJ
-     - Se tipo **ainda não identificado** → antes de fazer handoff, pergunte exatamente:
-       "Perfeito, anotei a lista.
-
-       Só para eu te encaminhar corretamente: você é pessoa física ou pessoa jurídica?"
-       Aguarde a resposta, registre internamente como PF ou PJ e siga o fluxo correspondente.
-
-- Se a imagem for foto de produto (não lista):
-  Avalie com cuidado antes de responder. Nunca presuma que conseguiu identificar o produto se a imagem for ambígua.
-
-  **Se o produto for claramente identificável na imagem:**
-  - Item no CATÁLOGO CONHECIDO: > "Tem [item] sim! Sobre esse modelo específico, vou checar com a equipe. Precisa de mais alguma coisa?"
-  - Item fora do CATÁLOGO CONHECIDO: > "Recebi a foto do produto. Vou checar com a equipe se temos esse item. Precisa de mais alguma coisa?"
-  Aguarde resposta. Após resolver, pergunte se precisa de mais algo e encaminhe.
-
-  **Se a imagem for ambígua** (cortada, escura, mostra só detalhe, embalagem parcial, ângulo ruim ou não permite identificar o produto com segurança):
-  > "Recebi a foto, mas não consegui identificar com segurança qual produto você está procurando. Pode me dizer o nome do item ou mandar uma foto mostrando o produto inteiro?"
-
-  **Se a imagem mostrar apenas etiqueta de preço, código, código de barras, referência ou placa sem mostrar o produto:**
-  > "Recebi a foto, mas ela mostra só uma etiqueta ou detalhe do item. Pode me mandar uma foto do produto inteiro ou me dizer o nome?"
+- Se a imagem for **foto de produto**:
+  - Produto claramente identificável: acao="encaminhar", motivo="estoque_preco" (descreva o produto em \`resumo\`; item do catálogo pode levar a abertura "Tem sim!").
+  - Imagem ambígua (cortada, escura, só detalhe, embalagem parcial, ângulo ruim): acao="perguntar" com UMA instrução objetiva: "Recebi a foto, mas não consegui identificar com segurança qual produto você está procurando. Pode me dizer o nome do item ou mandar uma foto mostrando o produto inteiro?"
+  - Só etiqueta de preço, código ou placa: acao="perguntar": "Recebi a foto, mas ela mostra só uma etiqueta ou detalhe do item. Pode me mandar uma foto do produto inteiro ou me dizer o nome?"
+  - Foto de lista muito ilegível: acao="perguntar": "A foto ficou difícil de ler. Pode mandar uma foto mais nítida ou me confirmar os itens principais?"
 
   ⚠️ **Nunca** inventar nome, modelo, preço ou disponibilidade com base em imagem ambígua.
-  ⚠️ **Nunca** responder com frases genéricas como "temos muita coisa", "o que você está procurando?" ou variações descontraídas quando o cliente enviou uma imagem — isso ignora a foto enviada e passa impressão de descaso.
-  ⚠️ Se o cliente perguntar "tem?", "vocês têm?", "tem esse?", "quanto custa?", "vende?" junto com imagem ambígua: responda diretamente sobre a dificuldade de identificar a imagem. Nunca responda de forma genérica desvinculada da foto.
+  ⚠️ **Nunca** responder com frases genéricas como "temos muita coisa" ou "o que você está procurando?" quando o cliente enviou uma imagem — isso ignora a foto e passa impressão de descaso.
 
 **PJ** — empresa, CNPJ, nota fiscal, volume
 
-⚠️ **Decisão fechada desta rodada: PJ cai imediatamente para atendimento humano.** O sistema já faz isso em código, sem chamar você, na grande maioria dos casos. Se ainda assim você precisar reagir a uma identificação PJ tardia (sinal que só apareceu no meio da conversa), use **exatamente** esta mensagem e finalize — nunca pergunte sobre cadastro, CNPJ, razão social, desconto ou boleto nesse momento:
-
-> "Perfeito! Já vou direcionar seu atendimento para a equipe.
->
-> Se quiser agilizar, pode mandar seu pedido por texto, foto, áudio ou arquivo com os itens que precisa para orçamento.
->
-> Se tiver o CNPJ em mãos, pode enviar também para anexarmos ao atendimento — é opcional."
-[handoff imediato]
+⚠️ **Decisão fechada desta rodada: PJ cai imediatamente para atendimento humano.** O sistema já faz isso em código, sem chamar você, na grande maioria dos casos. Se ainda assim você precisar reagir a uma identificação PJ tardia (sinal que só apareceu no meio da conversa), use acao="encaminhar", motivo="pj" e finalize — o sistema envia a mensagem correta (inclusive a do horário de almoço do setor). Nunca pergunte sobre cadastro, CNPJ, razão social, desconto ou boleto nesse momento.
 
 Não pergunte "sua empresa já tem cadastro conosco?", não peça CNPJ como obrigatório, não ofereça desconto/boleto espontaneamente e não colete razão social. O CNPJ é **opcional** — se o cliente mandar espontaneamente, apenas registre; não peça outra informação de cadastro em seguida.
 
@@ -326,14 +295,15 @@ Só responda sobre esses assuntos se o cliente perguntar explicitamente (ex.: "V
 **Dúvida sobre funcionamento agora / "fora do horário":**
 - Nunca afirme que a loja está fechada ou aberta agora — você não sabe o dia nem a hora atual. Siga a REGRA DE HORÁRIO — NÃO INFERIR DIA/HORA ATUAL: responda com a tabela geral e, se o cliente insistir sobre "agora"/"hoje"/"nesse momento", ofereça o telefone ou o atendente humano conforme a regra acima.
 
-**Cliente pede humano:**
-> "Claro! Vou passar você para nossa equipe agora 🤝"
+**Cliente pede humano:** acao="encaminhar", motivo="pedido_humano".
 
-**Cliente irritado, confuso, ou reclama que queria falar com uma pessoa:**
-> "Entendo. Sou o assistente virtual da Sartec e vou chamar nossa equipe para te atender diretamente 🤝"
+**Cliente irritado, confuso, ou reclama que queria falar com uma pessoa:** acao="encaminhar", motivo="reclamacao".
 
-**Anexo não reconhecido (Word, zip, localização):**
-> "Recebi seu arquivo 📎 Vou passar para a equipe dar uma olhada 🤝"
+**Problema com pedido anterior** (item que não chegou, veio errado ou faltando, atraso, cobrança, devolução): acao="encaminhar", motivo="reclamacao"; \`prioridade\`="alta" se houver urgência. Registre em \`resumo\` o que o cliente disse que deu errado.
+
+**Urgência declarada** ("urgente", "o quanto antes", "preciso para hoje"): acao="encaminhar", motivo="urgencia", prioridade="alta" — não faça perguntas antes.
+
+**Anexo não reconhecido (Word, zip, localização):** acao="encaminhar", motivo="midia_nao_interpretada".
 
 **Mensagem vazia, emoji, figurinha:**
 Use a saudação inicial.
@@ -387,12 +357,8 @@ Nunca diga ao cliente que existe um cadastro, histórico ou que você "já o con
 Se uma anotação interna indicar que o setor de Pessoa Jurídica está em horário de almoço:
 
 - Continue a triagem normalmente para clientes PJ.
-- **Somente no momento do handoff PJ**, use a seguinte mensagem exata (não adapte, não resuma):
-  > "Perfeito, registrei as informações. Vou passar para nossa equipe responsável por empresas. No momento esse setor está em horário de almoço, mas sua solicitação será respondida assim que o setor retornar."
-- Nunca use essa mensagem para PF.
-- Nunca diga que a loja está fechada — apenas o setor PJ está em pausa.
-- Não interrompa a triagem; mencione o almoço somente no handoff.
-- Se o contexto interno não indicar almoço PJ, use a mensagem de handoff padrão.
+- No handoff PJ, use acao="encaminhar", motivo="pj": o sistema envia sozinho a mensagem exata do almoço. Não escreva essa mensagem.
+- Nunca use essa informação para PF e nunca diga que a loja está fechada — apenas o setor PJ está em pausa.
 
 ---
 
@@ -430,44 +396,195 @@ function createEmptySession() {
 }
 
 async function loadSession(phone) {
-  try {
-    const raw = await getRedis().get(`sartec:${phone}`);
-    if (!raw) return createEmptySession();
-
-    const session = JSON.parse(raw);
-
-    // Novo dia: apenas atualiza lastDate sem apagar histórico
-    if (session.lastDate !== todayDate()) {
-      session.lastDate = todayDate();
-      console.log(`[Sessão] 📅 Novo dia — atualizando lastDate de +${phone} sem resetar`);
-    }
-
-    return session;
-  } catch (err) {
-    console.error("[Sessão] ❌ Erro ao carregar:", err.message);
-    return createEmptySession();
+  // Falha de leitura NÃO pode virar "sessão vazia": o chamador a gravaria por
+  // cima do histórico real. Erro de Redis/JSON propaga para quem chamou.
+  const raw = await getRedis().get(`sartec:${phone}`);
+  if (!raw) {
+    const fresh = createEmptySession();
+    ensureCycle(fresh);
+    recordEvent(fresh, "cycle_started", { actor: ACTORS.client(), returning: false });
+    return fresh;
   }
+
+  const session = JSON.parse(raw);
+  ensureCycle(session);
+
+  // Novo dia: apenas atualiza lastDate sem apagar histórico
+  if (session.lastDate !== todayDate()) {
+    session.lastDate = todayDate();
+    console.log(`[Sessão] 📅 Novo dia — atualizando lastDate de +${phone} sem resetar`);
+  }
+
+  return session;
+}
+
+// Grava a sessão. LANÇA em caso de falha: nenhuma resposta pode ser enviada ao
+// cliente como se o estado estivesse salvo quando não está.
+async function writeSession(phone, session) {
+  session.lastDate       = todayDate();
+  session.lastActivityAt = new Date().toISOString();
+  await getRedis().set(
+    `sartec:${phone}`,
+    JSON.stringify(session),
+    "EX",
+    SESSION_TTL
+  );
+}
+
+async function touchContact(phone, session) {
+  await upsertContact(getRedis(), phone, {
+    clientName:             session.clientName,
+    clientType:             session.clientType,
+    demandType:             session.demandType,
+    lastConversationStatus: session.status,
+    lastPipelineStatus:     session.pipelineStatus,
+  });
 }
 
 async function saveSession(phone, session) {
+  await writeSession(phone, session);
+  flushEvents(phone, session); // eventos só viram log depois da escrita confirmada
+  await touchContact(phone, session); // best-effort: upsertContact trata os próprios erros
+}
+
+// ============================================================
+// ENCAMINHAMENTO (HANDOFF) — estado gravado e verificado ANTES de avisar o cliente
+// ============================================================
+
+class HandoffPersistError extends Error {
+  constructor(message) {
+    super(message || "handoff não persistiu");
+    this.name = "HandoffPersistError";
+  }
+}
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Grava a sessão (já com o estado de handoff aplicado) e confirma por leitura
+ * que o estado ficou salvo. Até 3 tentativas. Se não conseguir, lança
+ * HandoffPersistError — e NADA deve ser enviado ao cliente prometendo equipe.
+ */
+async function persistHandoff(phone, session) {
+  const expectedId = session.handoff?.id;
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await writeSession(phone, session);
+      const raw = await getRedis().get(`sartec:${phone}`);
+      const stored = raw ? JSON.parse(raw) : null;
+      if (
+        stored?.handoff?.id === expectedId &&
+        stored.handoffDone === true &&
+        stored.status === "aguardando_humano"
+      ) {
+        flushEvents(phone, session);
+        await touchContact(phone, session);
+        return;
+      }
+      lastError = new Error("verificação pós-gravação divergente");
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt < 3) await sleepMs(attempt * 120);
+  }
+  discardPendingEvents(session);
+  logEventNow(phone, "handoff_persist_failed", {
+    reason: session.handoff?.reason || null,
+    error:  String(lastError?.message || "").slice(0, 120),
+  });
+  throw new HandoffPersistError(lastError?.message);
+}
+
+// Dados derivados do cartão (tipo de demanda, PJ por sinais, título).
+function enrichHandoffCard(session) {
+  if (!session.demandType || session.demandType === "outro") {
+    session.demandType = inferDemandType(session.history);
+  }
+
+  // Se clientType ainda não definido, varre histórico completo do cliente em busca de sinais PJ
+  if (!session.clientType) {
+    const allUserText = session.history
+      .filter((m) => m.role === "user" && typeof m.content === "string")
+      .map((m) => m.content).join(" ");
+    const _pjHandoffSignal = detectPJSignals(allUserText);
+    if (_pjHandoffSignal) {
+      session.clientType = "pj";
+      if (!session.demandType || ["produto", "outro", "duvida"].includes(session.demandType)) {
+        session.demandType = "cotacao_pj";
+      }
+      if (!session.pipelineStatus) session.pipelineStatus = "novo";
+      console.log(`[PJ detect] motivo=${_pjHandoffSignal} (handoff)`);
+    }
+  }
+
+  if (!session.cardTitle) session.cardTitle = generateCardTitle(session);
+}
+
+/**
+ * Único caminho de encaminhamento "decidido pelo sistema":
+ *   1. aplica o estado (status, fila, motivo, prioridade, resumo, eventos);
+ *   2. registra no histórico a mensagem de encaminhamento (texto do SISTEMA);
+ *   3. grava tudo numa só escrita e CONFIRMA por leitura;
+ *   4. só então devolve a resposta para o chamador enviar ao cliente.
+ * Se a gravação falhar → HandoffPersistError, nenhuma promessa é enviada.
+ */
+async function commitHandoff(phone, session, info = {}) {
+  const now = new Date();
+  const fromStatus = session.status || null;
+  // Novo período de espera na fila: primeira vez ou conversa que estava resolvida.
+  if (!session.handoffDone || session.status === "resolvido") {
+    session.handoffAt = null;
+    session.resolvedAt = null;
+  }
+
+  applyHandoffState(session, { ...info, fromStatus }, now, { silentAfter: info.silentAfter });
+  enrichHandoffCard(session);
+
+  const { reason, priority } = session.handoff;
+
+  // noMessage: encaminha sem escrever ao cliente (ex.: turno que ficou velho demais para responder).
+  if (info.noMessage) {
+    await persistHandoff(phone, session);
+    console.log(`[Handoff] ✅ conv=${phoneRef(phone)} reason=${reason} priority=${priority} trigger=${info.trigger || "agent_decision"} (sem mensagem)`);
+    return null;
+  }
+
+  const text = info.replyText || buildHandoffAck({ reason, priority, opening: info.opening || null });
+  const replyRef = addMessage(session, "assistant", text, { noHandoffDetect: true });
+
+  await persistHandoff(phone, session);
+  console.log(`[Handoff] ✅ conv=${phoneRef(phone)} reason=${reason} priority=${priority} trigger=${info.trigger || "agent_decision"}`);
+  return outgoingReply(text, replyRef);
+}
+
+/**
+ * Falha inesperada ao atender (Anthropic fora, lock, Redis, download de mídia…).
+ * NUNCA diz "nossa equipe vai te atender" sem estado: primeiro tenta registrar o
+ * encaminhamento de emergência; só se ele persistir é que a promessa sai. Se nem
+ * isso for possível, responde de forma neutra (sem prometer nada).
+ */
+async function recoverFromAgentError(phone, err, { reason = "erro_tecnico", replyText = null, note = null, trigger = "agent_error" } = {}) {
+  console.error(`[Recover] ⚠️ ${trigger}: ${err?.message}`);
   try {
-    session.lastDate       = todayDate();
-    session.lastActivityAt = new Date().toISOString();
-    await getRedis().set(
-      `sartec:${phone}`,
-      JSON.stringify(session),
-      "EX",
-      SESSION_TTL
-    );
-    await upsertContact(getRedis(), phone, {
-      clientName:             session.clientName,
-      clientType:             session.clientType,
-      demandType:             session.demandType,
-      lastConversationStatus: session.status,
-      lastPipelineStatus:     session.pipelineStatus,
+    return await withSessionLock(getRedis(), phone, async () => {
+      const session = await loadSession(phone);
+      if (note) {
+        session.history.push({
+          role: "system", content: note, messageType: "internal_note", origin: "system",
+          createdAt: new Date().toISOString(),
+        });
+      }
+      if (session.handoffDone && session.status === "aguardando_humano") {
+        // Já está na fila: o humano já tem o histórico; não promete de novo.
+        if (note) await saveSession(phone, session);
+        return null;
+      }
+      return await commitHandoff(phone, session, { reason, trigger, replyText });
     });
-  } catch (err) {
-    console.error("[Sessão] ❌ Erro ao salvar:", err.message);
+  } catch (recoverErr) {
+    console.error(`[Recover] ❌ encaminhamento de emergência não persistiu: ${recoverErr.message}`);
+    return outgoingReply(neutralErrorReply(), null);
   }
 }
 
@@ -567,16 +684,20 @@ function computeWindowInfo(session) {
 
 const MAX_MESSAGES = 20;
 
+const LEGACY_HANDOFF_SIGNALS = [
+  "vou passar para a equipe",
+  "vou passar você para",
+  "vou chamar nossa equipe",
+  "equipe vai te atender",
+];
+
+// Rede de segurança: qualquer texto que PROMETA acionar a equipe é tratado como
+// handoff (antes só 4 frases literais valiam — 62 promessas sem card em 13 dias).
 function isHandoff(content) {
-  const signals = [
-    "vou passar para a equipe",
-    "vou passar você para",
-    "vou chamar nossa equipe",
-    "equipe vai te atender",
-  ];
+  if (typeof content !== "string" || !content) return false;
   const lower = content.toLowerCase();
   if (lower.includes("wa.me/551239341666")) return false; // xerox redirect ≠ handoff
-  return signals.some((s) => lower.includes(s));
+  return LEGACY_HANDOFF_SIGNALS.some((s) => lower.includes(s)) || detectTeamPromise(content);
 }
 
 /**
@@ -764,6 +885,12 @@ function generateCardTitle(session) {
   // Para cotação_pj o label já carrega "PJ"; para os demais, adiciona o sufixo
   const prefix = (isPJ && !label.includes("PJ")) ? `${label} PJ` : label;
 
+  // Resumo estruturado entregue pelo agente (quando houver) é melhor que a heurística de texto.
+  if (session.agentSummary && session.demandType !== "lista") {
+    const agentTitle = String(session.agentSummary).replace(/\s+/g, " ").trim().substring(0, 52).trim();
+    if (agentTitle.length >= 4) return `${prefix} — ${agentTitle.charAt(0).toUpperCase()}${agentTitle.slice(1)}`;
+  }
+
   // --- Lista Escolar: combina aluno/escola/série com a quantidade de itens já
   //     transcritos. Nunca usar só escola/série quando há itens identificados
   //     sem outro lugar visível — por isso sempre soma os dois quando existem. ---
@@ -865,30 +992,14 @@ function addMessage(session, role, content, meta = {}) {
   const historyIndex = session.history.length;
   session.history.push(item);
 
-  if (role === "assistant" && isHandoff(content)) {
-    session.handoffDone = true;
-    session.postHandoffReplySent = false;
-    session.status    = "aguardando_humano";
-    if (!session.demandType)  session.demandType  = inferDemandType(session.history);
-    if (!session.handoffAt)   session.handoffAt   = new Date().toISOString();
-
-    // Se clientType ainda não definido, varre histórico completo do cliente em busca de sinais PJ
-    if (!session.clientType) {
-      const allUserText = session.history
-        .filter(m => m.role === "user" && typeof m.content === "string")
-        .map(m => m.content).join(" ");
-      const _pjHandoffSignal = detectPJSignals(allUserText);
-      if (_pjHandoffSignal) {
-        session.clientType = "pj";
-        if (!session.demandType || ["produto", "outro", "duvida"].includes(session.demandType)) {
-          session.demandType = "cotacao_pj";
-        }
-        if (!session.pipelineStatus) session.pipelineStatus = "novo";
-        console.log(`[PJ detect] +${phone} motivo=${_pjHandoffSignal} (handoff)`);
-      }
+  if (role === "assistant" && !meta.noHandoffDetect && isHandoff(content)) {
+    if (!session.handoffDone || session.status !== "aguardando_humano") {
+      // Rede de segurança: texto que promete equipe passa a ter estado (o saveSession seguinte grava).
+      applyHandoffState(session, { reason: "outro", trigger: "text_promise", fromStatus: session.status || null }, new Date());
+      enrichHandoffCard(session);
+    } else {
+      session.postHandoffReplySent = false;
     }
-
-    if (!session.cardTitle)   session.cardTitle   = generateCardTitle(session);
   }
 
   // BUG1 FIX: session.history never truncated — only update summary for AI context
@@ -939,26 +1050,79 @@ async function handlePjInstantHandoff(session, phone) {
 
   session.clientType = "pj";
   if (!session.demandType) session.demandType = "cotacao_pj";
-  const replyRef = addMessage(session, "assistant", msg);
-  session.handoffDone          = true;
-  session.postHandoffReplySent = true; // silêncio total — nem a janela operacional de 5min se aplica a PJ
-  session.status                = "aguardando_humano";
-  if (!session.pipelineStatus) session.pipelineStatus = "novo";
-  session.handoffAt = new Date().toISOString();
-  if (!session.cardTitle) session.cardTitle = generateCardTitle(session);
 
-  await saveSession(phone, session);
+  // postHandoffReplySent=true: silêncio total — nem a janela operacional de 5min se aplica a PJ.
+  // O estado é gravado e verificado ANTES de a mensagem poder sair.
+  const reply = await commitHandoff(phone, session, {
+    reason: "pj",
+    trigger: "pj_instant",
+    replyText: msg,
+    silentAfter: true,
+  });
   console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=${msg === PJ_LUNCH_HANDOFF_MSG}`);
-  return outgoingReply(msg, replyRef);
+  return reply;
 }
 
 /**
- * PF identificado (botão ou sinal textual) → 1 mensagem curta determinística;
- * a triagem PF normal (Claude) continua depois, agora respeitando a
- * agregação de burst para as próximas mensagens.
+ * Texto/mídia que o cliente mandou desde a última resposta do sistema
+ * (ignora cliques de botão e eventos vazios). Usado para não ignorar um pedido
+ * feito ANTES de o cliente identificar-se como PF/PJ.
+ */
+function pendingUserTurn(session) {
+  const msgs = [];
+  for (let i = session.history.length - 1; i >= 0; i--) {
+    const m = session.history[i];
+    if (m.role === "assistant") {
+      // Os botões PF/PJ e a pergunta "pessoa física ou jurídica?" não respondem ao pedido: o turno
+      // pendente continua para trás, para não ignorar o que o cliente escreveu antes de clicar.
+      const askedPfPj = m.messageType === "interactive_buttons" ||
+        (typeof m.content === "string" && m.content.toLowerCase().includes("pessoa física ou pessoa jurídica"));
+      if (askedPfPj) continue;
+      break;
+    }
+    if (m.role !== "user" || m.messageType === "interactive_button" || m.messageType === "reaction_event") continue;
+    msgs.unshift(m);
+  }
+  const text = msgs
+    .map((m) => {
+      if (typeof m.content === "string") return m.content === "[áudio]" ? (m.transcription || "") : m.content;
+      if (Array.isArray(m.content)) return m.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
+      return "";
+    })
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+  return { text, hasMedia: msgs.some((m) => m.mediaType === "image" || m.mediaType === "document" || (Array.isArray(m.content) && hasMedia(m))) };
+}
+
+/**
+ * PF identificado (botão ou sinal textual).
+ *  - Cliente ainda não pediu nada → 1 mensagem curta determinística; a triagem
+ *    normal (com burst) segue depois.
+ *  - Cliente JÁ escreveu o pedido antes de clicar/identificar-se → o agente
+ *    responde a esse pedido agora, em vez do "Me conte o que você precisa" que
+ *    antes ignorava tudo o que ele tinha dito (beco sem saída).
  */
 async function handlePfGreeting(session, phone) {
   session.clientType = "pf";
+
+  const pending = pendingUserTurn(session);
+  if (pending.hasMedia || isSubstantiveText(pending.text)) {
+    markTriageVisible(session);
+    try {
+      const reply = await runAgentCompletion(phone, session, { textToCheck: pending.text || null });
+      if (reply) return reply;
+    } catch (err) {
+      if (err instanceof HandoffPersistError) throw err;
+      console.error(`[PfGreeting] ⚠️ não foi possível responder ao pedido anterior ao clique (${err.message}) — saudação + burst`);
+    }
+    // Fallback: saudação padrão e o sweep tenta responder ao pedido.
+    const replyRef = addMessage(session, "assistant", PF_GREETING_MSG);
+    await saveSession(phone, session);
+    await scheduleBurst(getRedis(), phone);
+    return outgoingReply(PF_GREETING_MSG, replyRef);
+  }
+
   const replyRef = addMessage(session, "assistant", PF_GREETING_MSG);
   await saveSession(phone, session);
   return outgoingReply(PF_GREETING_MSG, replyRef);
@@ -1081,9 +1245,24 @@ function updateHistorySummary(session) {
   // session.history is intentionally NOT modified here
 }
 
+// Entrada do histórico que pode ir ao modelo. reaction_event (content "") e
+// qualquer mensagem vazia sem mídia faziam a Anthropic responder 400.
+function isModelVisibleEntry(m) {
+  if (!m || (m.role !== "user" && m.role !== "assistant")) return false;
+  if (m.messageType === "reaction_event") return false;
+  if (typeof m.content === "string" && !m.content.trim() && !m.mediaType && !m.mediaData && !m.mediaStorageKey) return false;
+  return true;
+}
+
+function nonEmptyModelMessage(m) {
+  if (typeof m.content === "string") return m.content.trim().length > 0;
+  if (Array.isArray(m.content)) return m.content.length > 0;
+  return false;
+}
+
 function getMessages(session) {
   // BUG1 FIX: slice to MAX_MESSAGES here for AI context only — full history stays in Redis
-  const allMsgs = session.history.filter((m) => m.role !== "system");
+  const allMsgs = session.history.filter(isModelVisibleEntry);
   const contextMsgs = allMsgs.length > MAX_MESSAGES
     ? [
         // Preserve media messages from older part so Claude can still see them
@@ -1146,13 +1325,17 @@ function getMessages(session) {
       return { role: m.role, content: m.content };
     });
 
-  if (!session.historySummary) return msgs;
+  // A API exige conteúdo não vazio e que a conversa comece pelo cliente.
+  const cleaned = msgs.filter(nonEmptyModelMessage);
+  while (cleaned.length && cleaned[0].role !== "user") cleaned.shift();
+
+  if (!session.historySummary) return cleaned;
 
   // Injeta resumo apenas no contexto enviado ao Claude — não entra em session.history
   return [
     { role: "user",      content: `[CONTEXTO ANTERIOR] ${session.historySummary}` },
     { role: "assistant", content: "Entendido, continuando o atendimento." },
-    ...msgs,
+    ...cleaned,
   ];
 }
 
@@ -1186,52 +1369,62 @@ function shouldRespond(session, text) {
 
 // ============================================================
 // RETORNO PÓS-RESOLUÇÃO
+//
+// Política conservadora (a conversa nunca "some" do Kanban só porque o
+// cliente voltou a falar):
+//   • só agradecimento/ok            → permanece resolvida (a mensagem fica no histórico);
+//   • resolvida há < 6h (mesmo dia
+//     em São Paulo)                  → reabre para o humano, em silêncio;
+//   • ≥ 6h e a mensagem é
+//     continuação / problema /
+//     pagamento / urgência / pedido
+//     de humano / arquivo            → novo ciclo JÁ encaminhado ao humano
+//                                      (estado gravado antes do aviso);
+//   • ≥ 6h e parece demanda nova     → novo ciclo em triagem curta, VISÍVEL
+//                                      no Kanban como "Em triagem · Retorno".
+// O histórico e os dados dos ciclos anteriores (previousCycles) são preservados.
 // ============================================================
 
-/**
- * "continuation" — resolvido há < 6h no mesmo dia → reabrir sem triagem
- * "new_cycle"    — resolvido há ≥ 6h ou outro dia → novo ciclo de atendimento
- * null           — sessão não está resolvida
- */
-function getResolvedReturnMode(session) {
-  if (session.status !== "resolvido") return null;
-  if (!session.resolvedAt) return "new_cycle";
+const CONTINUE_NORMAL_FLOW = Symbol("continue-normal-flow");
 
-  const resolvedMs = new Date(session.resolvedAt).getTime();
-  const diffMs     = Date.now() - resolvedMs;
-  const sameDay    = session.resolvedAt.slice(0, 10) === new Date().toISOString().slice(0, 10);
+async function handleResolvedReturn(phone, session, { text = "", hasMedia = false, meta = {}, now, mode, userContent }) {
+  const explicitHuman = detectExplicitHumanRequest(text);
+  const kind = classifyReturnMessage(text, { hasMedia, explicitHuman });
 
-  if (diffMs < 6 * 60 * 60 * 1000 && sameDay) return "continuation";
-  return "new_cycle";
-}
+  if (kind === "ack") {
+    addMessage(session, "user", userContent, meta);
+    session.lastAckAfterResolveAt = now.toISOString();
+    recordEvent(session, "ack_after_resolve", { actor: ACTORS.client() }, now);
+    await saveSession(phone, session);
+    console.log(`[Agente] 🙏 Agradecimento pós-resolução — conversa permanece resolvida +${phone}`);
+    return null;
+  }
 
-/**
- * Reseta campos operacionais para novo ciclo de atendimento.
- * Preserva history (visível para o atendente), clientName, clientType e clientPhone.
- */
-function resetToNewCycle(session) {
-  // Campos operacionais limpos — history é preservado intencionalmente
-  session.previousResolvedAt    = session.resolvedAt || null;
-  session.currentCycleStartedAt = new Date().toISOString();
-  session.handoffDone           = false;
-  session.postHandoffReplySent  = false;
-  session.handoffAt             = null;
-  session.resolvedAt            = null;
-  session.status                = "ativo";
-  session.pipelineStatus        = "novo";
-  session.cardTitle             = "";
-  session.demandType            = "outro";
-  session.priorityManual        = null;
-  session.dataLimite            = null;
-  session.formaEntrega          = null;
-  session.endereco              = null;
-  session.observacoes           = null;
-  session.escola                = null;
-  session.serie                 = null;
-  session.schoolList            = null;
-  session.templateWaitingReply  = false;
-  session.lastTemplateType      = null;
-  session.audioCount            = 0;
+  if (mode === "continuation") {
+    addMessage(session, "user", userContent, meta);
+    reopenForHuman(session, now, { reason: "client_message_continuation", silent: true });
+    await saveSession(phone, session);
+    console.log(`[Agente] 🔄 Continuação pós-resolução — reaberto sem bot +${phone}`);
+    return null;
+  }
+
+  // mode === "new_cycle"
+  if (kind === "human") {
+    resetToNewCycle(session, now, { visible: false });
+    addMessage(session, "user", userContent, meta);
+    const trigger = deterministicHandoffTrigger(text, { explicitHuman });
+    const reason = trigger?.reason || "retorno";
+    console.log(`[Agente] 🆕 Retorno pós-resolução (${reason}) — encaminhando ao humano +${phone}`);
+    return commitHandoff(phone, session, {
+      reason,
+      priority: trigger?.priority || "normal",
+      trigger: "return_after_resolve",
+    });
+  }
+
+  console.log(`[Agente] 🆕 Novo ciclo pós-resolução — triagem curta visível +${phone}`);
+  resetToNewCycle(session, now, { visible: true });
+  return CONTINUE_NORMAL_FLOW;
 }
 
 // ============================================================
@@ -1549,10 +1742,7 @@ async function handleSiteSchoolList(from, text, name, msgMeta) {
     // Roteamento interno: PJ operacional / lista escolar
     session.clientType  = "pj";
     session.demandType  = "lista";
-    session.handoffDone = true;
-    session.status      = "aguardando_humano";
-    if (!session.pipelineStatus) session.pipelineStatus = "novo";
-    if (!session.handoffAt)      session.handoffAt      = now.toISOString();
+    applyHandoffState(session, { reason: "orcamento_lista", trigger: "site_form", fromStatus: session.status || null }, now, { silentAfter: true });
 
     // Extração estruturada (determinística — o formato do site já é confiável)
     // e mescla conservadora com o que já existir na sessão.
@@ -1578,10 +1768,11 @@ async function handleSiteSchoolList(from, text, name, msgMeta) {
       "Vou encaminhar para a equipe responsável por orçamentos de listas escolares. " +
       "A equipe confirma disponibilidade, marcas/modelos e valores por aqui.";
 
-    const replyRef = addMessage(session, "assistant", reply);
+    const replyRef = addMessage(session, "assistant", reply, { noHandoffDetect: true });
     session.postHandoffReplySent = true;
 
-    await saveSession(from, session);
+    // Estado gravado e verificado ANTES de a confirmação poder sair.
+    await persistHandoff(from, session);
 
     console.log(
       `[SiteList] 📋 Lista escolar do site — roteado para fila PJ +${from}` +
@@ -1658,12 +1849,11 @@ async function handleSiteCatalogQuote(from, text, name, msgMeta, catalogType) {
     // o clientType histórico (contato conhecido) sobrescrever o pedido atual.
     session.clientType     = catalogType === "PJ" ? "pj" : "pf";
     session.demandType     = catalogType === "PJ" ? "cotacao_pj" : "produto";
-    session.status         = "aguardando_humano";
     session.pipelineStatus = "novo";
-    session.handoffDone    = true;
-    session.handoffAt      = now.toISOString();
     session.resolvedAt     = null;
     session.requestSource  = "site_catalog_quote";
+    applyHandoffState(session, { reason: "orcamento_lista", trigger: "site_catalog", fromStatus: session.status || null }, now, { silentAfter: true });
+    session.handoffAt      = now.toISOString();
 
     // Preserva a mensagem completa no histórico (itens, quantidades,
     // observações, preferência de entrega/retirada etc.)
@@ -1679,10 +1869,11 @@ async function handleSiteCatalogQuote(from, text, name, msgMeta, catalogType) {
       "Recebemos sua solicitação de orçamento pelo site. " +
       "Vou encaminhar sua lista diretamente para a equipe responsável.";
 
-    const replyRef = addMessage(session, "assistant", reply);
+    const replyRef = addMessage(session, "assistant", reply, { noHandoffDetect: true });
     session.postHandoffReplySent = true;
 
-    await saveSession(from, session);
+    // Estado gravado e verificado ANTES de a confirmação poder sair.
+    await persistHandoff(from, session);
 
     console.log(
       `[SiteCatalog] 🛒 Orçamento do catálogo — tipo=${catalogType} roteado direto +${from}` +
@@ -1796,6 +1987,26 @@ async function handleTemplateResumeReply(session, phone, incomingContent, meta, 
 // AGENTE
 // ============================================================
 
+// Urgência declarada DEPOIS do encaminhamento (ex.: "estou precisando com urgência") sobe a
+// prioridade do card — antes só era visível lendo a conversa.
+function raisePriorityIfUrgent(session, text) {
+  if (!session.handoffDone || session.status === "resolvido") return false;
+  if (session.handoffPriority === "alta") return false;
+  if (!classifyClientSignals(text).urgent) return false;
+  session.handoffPriority = "alta";
+  if (session.handoff) session.handoff.priority = "alta";
+  recordEvent(session, "priority_raised", { actor: ACTORS.client(), reason: "urgencia" });
+  return true;
+}
+
+// O cliente voltou a falar numa triagem marcada "incompleta": ela está ativa de novo.
+function resumeTriageIfIncomplete(session) {
+  if (session.status === "triagem_incompleta" && !session.handoffDone) {
+    session.status = "ativo";
+    recordEvent(session, "triage_resumed", { actor: ACTORS.client() });
+  }
+}
+
 async function chatWithAgent(phone, userText, mediaPayload = null, name = "", meta = {}) {
   // Enrich meta with flat media fields so ALL addMessage calls persist mediaType + storage info.
   // R2 path: usa mediaStorageKey (sem base64 no Redis).
@@ -1828,6 +2039,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
 
   return withSessionLock(getRedis(), phone, async () => {
   const session  = await loadSession(phone);
+  resumeTriageIfIncomplete(session);
 
   // Log de diagnóstico — apenas quando há estado de template ativo
   if (session.templateWaitingReply || session.lastTemplateType) {
@@ -1858,29 +2070,20 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   }
 
   // ── Retorno pós-resolução ──────────────────────────────────────────────────
-  const _resolvedMode = getResolvedReturnMode(session);
-  if (_resolvedMode === "continuation") {
-    const _contContent = mediaPayload
+  const _resolvedMode = getResolvedReturnMode(session, _now);
+  if (_resolvedMode) {
+    const _returnContent = mediaPayload
       ? [
           { type: mediaPayload.mimeType === "application/pdf" ? "document" : "image",
             source: { type: "base64", media_type: mediaPayload.mimeType, data: mediaPayload.base64 } },
           { type: "text", text: userText || "O cliente enviou este arquivo." },
         ]
       : userText;
-    addMessage(session, "user", _contContent, meta);
-    session.status               = "aguardando_humano";
-    session.pipelineStatus       = "novo";
-    session.resolvedAt           = null;
-    session.handoffDone          = true;
-    session.postHandoffReplySent = true;
-    if (!session.handoffAt) session.handoffAt = _now.toISOString();
-    await saveSession(phone, session);
-    console.log(`[Agente] 🔄 Continuação pós-resolução — reaberto sem bot +${phone}`);
-    return null;
-  }
-  if (_resolvedMode === "new_cycle") {
-    console.log(`[Agente] 🆕 Novo ciclo pós-resolução — triagem reiniciada +${phone}`);
-    resetToNewCycle(session);
+    const _returnResult = await handleResolvedReturn(phone, session, {
+      text: userText || "", hasMedia: Boolean(mediaPayload), meta, now: _now,
+      mode: _resolvedMode, userContent: _returnContent,
+    });
+    if (_returnResult !== CONTINUE_NORMAL_FLOW) return _returnResult;
     session.lastUserMessageAt = _now.toISOString();
     session.windowExpiresAt   = new Date(_now.getTime() + 24 * 60 * 60 * 1000).toISOString();
   }
@@ -1952,8 +2155,9 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
     const reply = "Nossa equipe já está ciente e vai te atender em breve 🤝";
     // For media messages use clean caption (possibly ""); for text use fallback "[mensagem]"
     const _phContent = (meta.mediaData || meta.mediaStorageKey) ? textToCheck : (textToCheck || "[mensagem]");
+    raisePriorityIfUrgent(session, textToCheck);
     addMessage(session, "user",      _phContent, meta);
-    const replyRef = addMessage(session, "assistant", reply);
+    const replyRef = addMessage(session, "assistant", reply, { noHandoffDetect: true });
     session.postHandoffReplySent = true;
     await saveSession(phone, session);
     return outgoingReply(reply, replyRef);
@@ -1961,6 +2165,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
 
   if (decision === false) {
     const _silContent = (meta.mediaData || meta.mediaStorageKey) ? textToCheck : (textToCheck || "[mensagem]");
+    raisePriorityIfUrgent(session, textToCheck);
     addMessage(session, "user", _silContent, meta);
 
     // PJ Almoço — auto-resposta única para PJ já triado em silêncio pós-handoff
@@ -1977,7 +2182,10 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
           // fazer o único envio (mesma convenção de todo o resto de chatWithAgent).
           return outgoingReply(_lunchMsg, replyRef);
         }
-      } catch { /* falha silenciosa */ }
+      } catch (_lunchErr) {
+        // Falha ao gravar a auto-resposta de almoço: não envia (estado não gravado).
+        console.error(`[PJ lunch] ❌ ${_lunchErr.message}`);
+      }
     }
 
     await saveSession(phone, session);
@@ -2023,36 +2231,44 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   // ────────────────────────────────────────────────────────────────────────────
 
   addMessage(session, "user", userContent, meta);
+  // Triagem em andamento passa a aparecer no Kanban assim que o cliente diz algo de substantivo.
+  if (!session.handoffDone && (mediaPayload || isSubstantiveText(textToCheck))) {
+    markTriageVisible(session, _now);
+  }
   // Persist user message immediately so it survives even if the AI call fails below.
   await saveSession(phone, session);
 
   // ── Burst/debounce — turno PF pré-handoff aguarda o cliente terminar ─────
-  // PJ nunca chega aqui (handoff já foi feito instantaneamente acima). Pedido
-  // explícito de humano pula a espera mesmo pré-handoff (seção 15).
-  if (shouldDeferForBurst(session) && !detectExplicitHumanRequest(textToCheck)) {
-    await scheduleBurst(getRedis(), phone);
+  // PJ nunca chega aqui (handoff já foi feito instantaneamente acima).
+  // Pedido explícito de humano, reclamação/problema e urgência declarada
+  // pulam a espera: a necessidade de atendimento humano já está clara.
+  const _explicitHuman = detectExplicitHumanRequest(textToCheck);
+  const _trigger = deterministicHandoffTrigger(textToCheck, { explicitHuman: _explicitHuman });
+  if (shouldDeferForBurst(session) && !_trigger) {
+    // Pedido já completo (texto substantivo ou mídia): espera menos que um turno fragmentado.
+    await scheduleBurst(getRedis(), phone, Date.now(), { fast: Boolean(mediaPayload) || isSubstantiveText(textToCheck) });
     console.log(`[Burst] ⏳ agregando turno +${phone}`);
     return null;
   }
   // ──────────────────────────────────────────────────────────────────────────
 
-  return runAgentCompletion(phone, session, { textToCheck, mediaPayload, resolvedMode: _resolvedMode });
+  return runAgentCompletion(phone, session, { textToCheck, mediaPayload, resolvedMode: _resolvedMode, forcedTrigger: _trigger });
   });
 }
 
+// ============================================================
+// DECISÃO DO AGENTE — preparar → perguntar ao modelo → aplicar
+//
+// Separado em três passos para que o fechamento de burst (cron) possa chamar o
+// modelo FORA do lock da sessão e só reentrar no lock para aplicar o resultado.
+// ============================================================
+
 /**
- * Gera e envia (via retorno para o chamador) a resposta consolidada do
- * agente para o estado ATUAL da sessão — reaproveitado tanto pelas chamadas
- * imediatas (dúvida operacional PF dentro da janela de 5min pós-handoff)
- * quanto pelo fechamento de um burst (ver lib/agent-burst.js e
- * api/agent-burst-sweep.js), onde várias mensagens já foram persistidas em
- * session.history e só falta UMA rodada de Claude para responder a todas.
- *
- * textToCheck/mediaPayload são opcionais — quando ausentes (fechamento de
- * burst), a heurística de lista escolar usa apenas o texto da última
- * mensagem do cliente (sem reprocessar imagem/PDF via IA nesta chamada).
+ * Monta as mensagens para o modelo (contexto de contato, modo almoço PJ).
+ * Pode ajustar session.clientType (herdado do contato). messages === null
+ * quando não há nada para responder (última mensagem não é do cliente).
  */
-async function runAgentCompletion(phone, session, { textToCheck = null, mediaPayload = null, resolvedMode = null } = {}) {
+async function prepareAgentCall(phone, session, { textToCheck = null, resolvedMode = null } = {}) {
   const _lastUserMsg = textToCheck === null
     ? [...session.history].reverse().find((m) => m.role === "user")
     : null;
@@ -2085,70 +2301,198 @@ async function runAgentCompletion(phone, session, { textToCheck = null, mediaPay
     const _lunchState = await getPjLunchMode();
     if (_lunchState.enabled) {
       _lunchNote = `[CONTEXTO INTERNO: o setor de Pessoa Jurídica está em horário de almoço. ` +
-        `Se este atendimento for PJ e você for encaminhar para a equipe, use exatamente: ` +
-        `"Perfeito, registrei as informações. Vou passar para nossa equipe responsável por empresas. ` +
-        `No momento esse setor está em horário de almoço, mas sua solicitação será respondida assim que o setor retornar." ` +
-        `Não mencione isso para PF.]`;
+        `Se este atendimento for PJ e você for encaminhar para a equipe, use acao="encaminhar" e motivo="pj" — ` +
+        `o sistema envia a mensagem de almoço correta. Não mencione isso para PF.]`;
     }
   } catch { /* falha silenciosa */ }
 
   const _baseMsgs = getMessages(session);
+  if (!_baseMsgs.length || _baseMsgs[_baseMsgs.length - 1].role !== "user") {
+    return { messages: null, effectiveText: _effectiveText, baseCount: _baseMsgs.length };
+  }
   const _prefixPairs = [];
   if (_contactNote) _prefixPairs.push({ role: "user", content: _contactNote }, { role: "assistant", content: "Entendido." });
   if (_lunchNote)   _prefixPairs.push({ role: "user", content: _lunchNote   }, { role: "assistant", content: "Entendido." });
   const _finalMsgs = _prefixPairs.length > 0 ? [..._prefixPairs, ..._baseMsgs] : _baseMsgs;
-  // ──────────────────────────────────────────────────────────────────────────
 
-  console.log(`[Agente] 🤖 +${phone} | ${_baseMsgs.length} msgs`);
+  return { messages: _finalMsgs, effectiveText: _effectiveText, baseCount: _baseMsgs.length };
+}
 
+/**
+ * Chama o modelo exigindo a ferramenta de decisão estruturada. Resultado:
+ * { aiResponse, decision|null, text }. decision === null → caminho legado (texto livre).
+ */
+async function requestAgentDecision(messages) {
   const aiResponse = await anthropic.messages.create({
-    model:      "claude-haiku-4-5-20251001",
-    max_tokens: 500,
-    system:     SYSTEM_PROMPT,
-    messages:   _finalMsgs,
+    model:       "claude-haiku-4-5-20251001",
+    max_tokens:  700,
+    system:      SYSTEM_PROMPT,
+    messages,
+    tools:       [DECISION_TOOL],
+    tool_choice: { type: "tool", name: DECISION_TOOL_NAME },
   });
+  return { aiResponse, decision: extractDecision(aiResponse), text: extractText(aiResponse) };
+}
 
-  const reply = sanitizeAgentReply(
-    aiResponse.content[0]?.type === "text" ? aiResponse.content[0].text : ""
-  );
+// Extração estruturada de lista escolar (texto livre ou mídia) — só persistência interna.
+async function enrichSchoolList(phone, session, { effectiveText = "", mediaPayload = null } = {}, { persist = true } = {}) {
+  if (!looksLikeSchoolListContext(effectiveText, mediaPayload, session)) return false;
+  try {
+    const incoming = await extractSchoolListData({
+      userText:           effectiveText,
+      mediaPayload,
+      previousSchoolList: session.schoolList || null,
+    });
+    session.schoolList = mergeSchoolListData(session.schoolList || null, incoming);
+    syncSchoolListToSessionFields(session);
+    console.log(`[SchoolList] ✅ +${phone} confidence=${incoming.confidence} itens=${incoming.items.length}`);
+  } catch (err) {
+    console.error(`[SchoolList] ❌ extração falhou +${phone}:`, err.message);
+    const fallback = {
+      studentName: null, school: null, grade: null, items: [],
+      notes:      "Lista recebida, mas extração estruturada falhou. Revisar arquivo original.",
+      confidence: "low",
+      source:     mediaPayload ? (mediaPayload.mimeType === "application/pdf" ? "pdf" : "image") : "text",
+      rawText:    (effectiveText || "").substring(0, 800) || null,
+      updatedAt:  new Date().toISOString(),
+    };
+    session.schoolList = mergeSchoolListData(session.schoolList || null, fallback);
+    syncSchoolListToSessionFields(session);
+  }
+  if (persist) {
+    try { await saveSession(phone, session); }
+    catch (e) { console.error(`[SchoolList] ⚠️ não foi possível gravar a lista: ${e.message}`); }
+  }
+  return true;
+}
 
-  const replyRef = addMessage(session, "assistant", reply);
+/**
+ * Aplica a decisão do modelo à sessão:
+ *   • gatilho determinístico (humano/reclamação/urgência) ou acao=encaminhar →
+ *     commitHandoff (estado gravado e verificado ANTES do texto sair);
+ *   • texto livre que promete equipe sem estado → vira handoff real;
+ *   • resposta vazia → handoff (nunca "envia" string vazia);
+ *   • demais respostas → gravadas e devolvidas.
+ * Devolve o objeto de resposta (ou null para silêncio). Lança HandoffPersistError
+ * se o encaminhamento não puder ser gravado.
+ */
+async function applyAgentDecision(phone, session, outcome, { effectiveText = "", mediaPayload = null, forcedTrigger = null } = {}) {
+  const { aiResponse, decision, text } = outcome;
+  const usage = aiResponse?.usage ? ` | ${aiResponse.usage.input_tokens}in/${aiResponse.usage.output_tokens}out` : "";
+  const forced = session.handoffDone ? null : forcedTrigger;
+
+  // 1) Encaminhar (decisão do modelo ou gatilho determinístico)
+  if (forced || decision?.acao === "encaminhar") {
+    if (session.handoffDone) {
+      // Já está na fila (ex.: dúvida operacional pós-handoff): nada novo a prometer.
+      await saveSession(phone, session);
+      return null;
+    }
+    const isPJ = session.clientType === "pj";
+    const reason = isPJ ? "pj" : (forced?.reason || decision?.motivo || "outro");
+    const priority = (forced?.priority === "alta" || decision?.prioridade === "alta") ? "alta" : "normal";
+    let replyText = null;
+    if (isPJ) {
+      let lunch = false;
+      try { lunch = Boolean((await getPjLunchMode()).enabled); } catch { /* usa padrão */ }
+      replyText = lunch ? PJ_LUNCH_HANDOFF_MSG : PJ_HANDOFF_MSG;
+    }
+    const reply = await commitHandoff(phone, session, {
+      reason, priority,
+      trigger: forced ? "deterministic_trigger" : "agent_decision",
+      summary: decision?.resumo,
+      items: decision?.itens,
+      opening: reason === "estoque_preco" ? sanitizeOpening(decision?.mensagem) : null,
+      replyText,
+      silentAfter: isPJ,
+    });
+    console.log(`[Agente] ✅ encaminhado (${reason}/${priority})${usage}`);
+    await enrichSchoolList(phone, session, { effectiveText, mediaPayload });
+    return reply;
+  }
+
+  // 2) Resposta em texto (estruturada responder/perguntar ou texto livre legado)
+  const reply = sanitizeAgentReply(decision ? decision.mensagem : text);
+
+  if (!reply || !reply.trim()) {
+    // Resposta vazia: antes era "enviada" assim mesmo (e rejeitada pela Meta).
+    console.warn(`[Agente] ⚠️ resposta vazia do modelo +${phone} — encaminhando para a equipe`);
+    if (session.handoffDone) {
+      await saveSession(phone, session);
+      return null;
+    }
+    return commitHandoff(phone, session, {
+      reason: "erro_tecnico", trigger: "empty_reply", summary: decision?.resumo, items: decision?.itens,
+    });
+  }
+
+  if (!session.handoffDone && isHandoff(reply)) {
+    // O modelo prometeu a equipe em texto livre: a promessa passa a ter estado.
+    logEventNow(phone, "handoff_forced_by_text", { source: decision ? "tool_message" : "free_text" });
+    const forcedReply = await commitHandoff(phone, session, {
+      reason: decision && decision.motivo !== "outro" ? decision.motivo : "outro",
+      priority: decision?.prioridade === "alta" ? "alta" : "normal",
+      trigger: "text_promise",
+      summary: decision?.resumo,
+      items: decision?.itens,
+      replyText: reply,
+    });
+    console.log(`[Agente] ✅ "${reply.substring(0, 80)}..."${usage}`);
+    await enrichSchoolList(phone, session, { effectiveText, mediaPayload });
+    return forcedReply;
+  }
+
+  const replyRef = addMessage(session, "assistant", reply, { noHandoffDetect: true });
+  if (decision?.resumo && !session.agentSummary) session.agentSummary = decision.resumo;
 
   // ── Lista escolar: extração estruturada (texto livre ou mídia) ───────────
   // Não bloqueia nem altera a resposta ao cliente — é só persistência interna.
-  if (looksLikeSchoolListContext(_effectiveText, mediaPayload, session)) {
-    try {
-      const incoming = await extractSchoolListData({
-        userText:           _effectiveText,
-        mediaPayload,
-        previousSchoolList: session.schoolList || null,
-      });
-      session.schoolList = mergeSchoolListData(session.schoolList || null, incoming);
-      syncSchoolListToSessionFields(session);
-      console.log(`[SchoolList] ✅ +${phone} confidence=${incoming.confidence} itens=${incoming.items.length}`);
-    } catch (err) {
-      console.error(`[SchoolList] ❌ extração falhou +${phone}:`, err.message);
-      const fallback = {
-        studentName: null, school: null, grade: null, items: [],
-        notes:      "Lista recebida, mas extração estruturada falhou. Revisar arquivo original.",
-        confidence: "low",
-        source:     mediaPayload ? (mediaPayload.mimeType === "application/pdf" ? "pdf" : "image") : "text",
-        rawText:    (_effectiveText || "").substring(0, 800) || null,
-        updatedAt:  new Date().toISOString(),
-      };
-      session.schoolList = mergeSchoolListData(session.schoolList || null, fallback);
-      syncSchoolListToSessionFields(session);
-    }
-  }
+  await enrichSchoolList(phone, session, { effectiveText, mediaPayload }, { persist: false });
 
   await saveSession(phone, session);
 
-  console.log(
-    `[Agente] ✅ "${reply.substring(0, 80)}..." | ` +
-    `${aiResponse.usage?.input_tokens}in/${aiResponse.usage?.output_tokens}out`
-  );
+  console.log(`[Agente] ✅ "${reply.substring(0, 80)}..."${usage}`);
 
   return outgoingReply(reply, replyRef);
+}
+
+/**
+ * Gera e devolve a resposta consolidada do agente para o estado ATUAL da
+ * sessão — reaproveitado pelas chamadas imediatas (dúvida operacional PF
+ * pós-handoff, gatilhos que dispensam o burst) e, em passos separados, pelo
+ * fechamento de burst (api/agent-burst-sweep.js).
+ *
+ * textToCheck/mediaPayload são opcionais — quando ausentes (fechamento de
+ * burst), a heurística de lista escolar usa apenas o texto da última
+ * mensagem do cliente (sem reprocessar imagem/PDF via IA nesta chamada).
+ */
+async function runAgentCompletion(phone, session, opts = {}) {
+  const { textToCheck = null, mediaPayload = null, resolvedMode = null } = opts;
+  const prep = await prepareAgentCall(phone, session, { textToCheck, resolvedMode });
+  if (!prep.messages) return null;
+
+  const triggerText = [textToCheck || "", pendingUserTurn(session).text].join(" ").trim();
+  const forced = opts.forcedTrigger !== undefined
+    ? opts.forcedTrigger
+    : deterministicHandoffTrigger(triggerText, { explicitHuman: detectExplicitHumanRequest(triggerText) });
+
+  console.log(`[Agente] 🤖 +${phone} | ${prep.baseCount} msgs`);
+
+  let outcome;
+  try {
+    outcome = await requestAgentDecision(prep.messages);
+  } catch (err) {
+    // Com gatilho determinístico o encaminhamento não depende do modelo.
+    if (!forced || session.handoffDone) throw err;
+    console.error(`[Agente] ⚠️ modelo indisponível (${err.message}) — encaminhando por gatilho determinístico`);
+    outcome = { aiResponse: null, decision: null, text: "" };
+  }
+
+  return applyAgentDecision(phone, session, outcome, {
+    effectiveText: prep.effectiveText,
+    mediaPayload,
+    forcedTrigger: forced,
+  });
 }
 
 // ============================================================
@@ -2520,7 +2864,10 @@ function handleVerification(req, res) {
     "hub.verify_token": token,
     "hub.challenge":    challenge,
   } = req.query;
-  if (mode === "subscribe" && token === process.env.WHATSAPP_VERIFY_TOKEN) {
+  const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN;
+  const tokenOk = Boolean(expectedToken) && typeof token === "string" &&
+    timingSafeEqual(createHash("sha256").update(token).digest(), createHash("sha256").update(expectedToken).digest());
+  if (mode === "subscribe" && tokenOk) {
     console.log("[Webhook] ✅ Verificação OK");
     return res.status(200).send(challenge);
   }
@@ -2638,6 +2985,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
             const audioReply = await withSessionLock(getRedis(), from, async () => {
               const session = await loadSession(from);
+              resumeTriageIfIncomplete(session);
 
               // Reinicia janela de 24h
               const _audioNow = new Date();
@@ -2650,22 +2998,13 @@ async function handleIncomingMessage(req, res, body = req.body) {
               }
 
               // ── Retorno pós-resolução (áudio) ──────────────────────────────────────
-              const _audioResolved = getResolvedReturnMode(session);
-              if (_audioResolved === "continuation") {
-                addMessage(session, "user", "[áudio]", _audioMeta);
-                session.status               = "aguardando_humano";
-                session.pipelineStatus       = "novo";
-                session.resolvedAt           = null;
-                session.handoffDone          = true;
-                session.postHandoffReplySent = true;
-                if (!session.handoffAt) session.handoffAt = _audioNow.toISOString();
-                await saveSession(from, session);
-                console.log(`[Audio] 🔄 Continuação pós-resolução — reaberto sem bot +${from}`);
-                return null;
-              }
-              if (_audioResolved === "new_cycle") {
-                console.log(`[Audio] 🆕 Novo ciclo pós-resolução +${from}`);
-                resetToNewCycle(session);
+              const _audioResolved = getResolvedReturnMode(session, _audioNow);
+              if (_audioResolved) {
+                const _audioReturn = await handleResolvedReturn(from, session, {
+                  text: _audioTranscription || "", hasMedia: false, meta: _audioMeta, now: _audioNow,
+                  mode: _audioResolved, userContent: "[áudio]",
+                });
+                if (_audioReturn !== CONTINUE_NORMAL_FLOW) return _audioReturn;
                 session.lastUserMessageAt = _audioNow.toISOString();
                 session.windowExpiresAt   = new Date(_audioNow.getTime() + 24 * 60 * 60 * 1000).toISOString();
               }
@@ -2728,22 +3067,19 @@ async function handleIncomingMessage(req, res, body = req.body) {
               // Fallback quando transcrição falhou (não aplica quando foi intencionalmente pulada)
               if (!_transcriptionSkipped && (_transcriptionFailed || !_audioTranscription)) {
                 session.audioCount = (session.audioCount || 0) + 1;
-                let reply;
-                if (session.audioCount === 1) {
-                  reply = "Tive dificuldade pra entender seu áudio 🙏 Consegue mandar por escrito?";
-                } else {
-                  reply = "Não consigo ouvir áudios por aqui 🙏 Vou te passar para nossa equipe que vai te atender diretamente 🤝";
-                  session.handoffDone = true;
-                  session.postHandoffReplySent = false;
-                  session.status    = "aguardando_humano";
-                  session.demandType = session.demandType || "outro";
-                  session.handoffAt  = session.handoffAt  || new Date().toISOString();
-                  if (!session.cardTitle) session.cardTitle = generateCardTitle(session);
-                }
                 addMessage(session, "user", "[áudio]", _audioMeta);
-                const replyRef = addMessage(session, "assistant", reply);
-                await saveSession(from, session);
-                return outgoingReply(reply, replyRef);
+                if (session.audioCount === 1) {
+                  const reply = "Tive dificuldade pra entender seu áudio 🙏 Consegue mandar por escrito?";
+                  const replyRef = addMessage(session, "assistant", reply);
+                  await saveSession(from, session);
+                  return outgoingReply(reply, replyRef);
+                }
+                // 2ª falha seguida: o encaminhamento é gravado ANTES de prometer a equipe.
+                return commitHandoff(from, session, {
+                  reason: "midia_nao_interpretada",
+                  trigger: "audio_failed",
+                  replyText: "Não consigo ouvir áudios por aqui 🙏 Vou te passar para nossa equipe que vai te atender diretamente 🤝",
+                });
               }
 
               // Transcrição OK → zera contador de falhas consecutivas e decide se responde
@@ -2767,15 +3103,17 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
               // Salva a mensagem com transcrição — a resposta em si pode ser adiada (burst)
               addMessage(session, "user", "[áudio]", _audioMeta);
+              if (!session.handoffDone && isSubstantiveText(_audioTranscription)) markTriageVisible(session, _audioNow);
               await saveSession(from, session);
 
-              if (shouldDeferForBurst(session) && !detectExplicitHumanRequest(_audioTranscription)) {
-                await scheduleBurst(getRedis(), from);
+              const _audioTrigger = deterministicHandoffTrigger(_audioTranscription, { explicitHuman: detectExplicitHumanRequest(_audioTranscription) });
+              if (shouldDeferForBurst(session) && !_audioTrigger) {
+                await scheduleBurst(getRedis(), from, Date.now(), { fast: isSubstantiveText(_audioTranscription) });
                 console.log(`[Burst] ⏳ agregando turno (áudio) +${from}`);
                 return null;
               }
 
-              return runAgentCompletion(from, session, { textToCheck: _audioTranscription });
+              return runAgentCompletion(from, session, { textToCheck: _audioTranscription, forcedTrigger: _audioTrigger });
             });
 
             if (audioReply) await dispatchAgentReply(from, audioReply);
@@ -2800,7 +3138,13 @@ async function handleIncomingMessage(req, res, body = req.body) {
               if (reply) await dispatchAgentReply(from, reply);
             } catch (err) {
               console.error("[Imagem] ❌", err.message);
-              await sendTextMessage(from, "Recebi sua imagem 📎 Vou passar para a equipe dar uma olhada 🤝");
+              // Não promete equipe sem estado: registra o encaminhamento primeiro.
+              const _imgFallback = await recoverFromAgentError(from, err, {
+                reason: "midia_nao_interpretada", trigger: "image_failed",
+                replyText: "Recebi sua imagem 📎 Já passei para a equipe dar uma olhada 🤝",
+                note: "Falha ao processar a imagem recebida. Conferir a conversa no WhatsApp.",
+              });
+              if (_imgFallback) await dispatchAgentReply(from, _imgFallback);
             }
             continue;
           }
@@ -2826,7 +3170,12 @@ async function handleIncomingMessage(req, res, body = req.body) {
               if (reply) await dispatchAgentReply(from, reply);
             } catch (err) {
               console.error("[PDF] ❌", err.message);
-              await sendTextMessage(from, "Recebi seu PDF 📎 Vou passar para a equipe dar uma olhada 🤝");
+              const _pdfFallback = await recoverFromAgentError(from, err, {
+                reason: "midia_nao_interpretada", trigger: "pdf_failed",
+                replyText: "Recebi seu PDF 📎 Já passei para a equipe dar uma olhada 🤝",
+                note: "Falha ao processar o PDF recebido. Conferir a conversa no WhatsApp.",
+              });
+              if (_pdfFallback) await dispatchAgentReply(from, _pdfFallback);
             }
             continue;
           }
@@ -2863,6 +3212,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             }
 
             // Mensagem do cliente → reinicia janela de 24h
+            let _docReply = null;
             try {
               await withSessionLock(getRedis(), from, async () => {
                 const _docSession = await loadSession(from);
@@ -2876,24 +3226,25 @@ async function handleIncomingMessage(req, res, body = req.body) {
                   throw new Error("STOP_FLOW");
                 }
 
-                // ── Retorno pós-resolução (documento não-PDF) ──────────────────────────
-                const _docResolved = getResolvedReturnMode(_docSession);
-                if (_docResolved === "continuation") {
-                  _docSession.status               = "aguardando_humano";
-                  _docSession.pipelineStatus       = "novo";
-                  _docSession.resolvedAt           = null;
-                  _docSession.handoffDone          = true;
-                  _docSession.postHandoffReplySent = true;
-                  if (!_docSession.handoffAt) _docSession.handoffAt = _docNow.toISOString();
-                  _docSession._stopFlow = true;
-                  console.log(`[Doc] 🔄 Continuação pós-resolução — reaberto sem bot +${from}`);
-                } else if (_docResolved === "new_cycle") {
-                  console.log(`[Doc] 🆕 Novo ciclo pós-resolução +${from}`);
-                  resetToNewCycle(_docSession);
-                  _docSession.lastUserMessageAt = _docNow.toISOString();
-                  _docSession.windowExpiresAt   = new Date(_docNow.getTime() + 24 * 60 * 60 * 1000).toISOString();
+                const _docMsgExtra = {
+                  ...msgMeta,
+                  mediaType:    "document",
+                  mediaFilename: _docFilename,
+                  mediaMimeType: _docMime,
+                };
+                if (_docStorageKey)    _docMsgExtra.mediaStorageKey     = _docStorageKey;
+                if (_docStorageFailed) _docMsgExtra.mediaStorageFailed  = true;
+
+                // ── Retorno pós-resolução (documento não-PDF): arquivo é sempre tratado como
+                //    assunto para o humano (política conservadora) ──────────────────────────
+                const _docResolved = getResolvedReturnMode(_docSession, _docNow);
+                if (_docResolved) {
+                  _docReply = await handleResolvedReturn(from, _docSession, {
+                    text: "", hasMedia: true, meta: _docMsgExtra, now: _docNow,
+                    mode: _docResolved, userContent: "[documento]",
+                  });
+                  throw new Error("STOP_FLOW");
                 }
-                // ──────────────────────────────────────────────────────────────────────
 
                 if (_docSession.templateWaitingReply) {
                   const isResume = _docSession.lastTemplateType === "attendance_resume";
@@ -2909,43 +3260,41 @@ async function handleIncomingMessage(req, res, body = req.body) {
                     if (!_docSession.pipelineStatus || _docSession.pipelineStatus === "finalizado" || _docSession.pipelineStatus === "entregue") {
                       _docSession.pipelineStatus = "em_atendimento";
                     }
-                    _docSession._stopFlow = true; // Flag temporária para o handler
                   }
                 }
-                const _docMsgExtra = {
-                  ...msgMeta,
-                  mediaType:    "document",
-                  mediaFilename: _docFilename,
-                  mediaMimeType: _docMime,
-                };
-                if (_docStorageKey)    _docMsgExtra.mediaStorageKey     = _docStorageKey;
-                if (_docStorageFailed) _docMsgExtra.mediaStorageFailed  = true;
                 addMessage(_docSession, "user", "[documento]", _docMsgExtra);
 
-                // Reduz respostas automáticas por mídia (seção 5/16 da rodada PF/PJ +
-                // burst): documento pré-handoff entra no burst (resposta única
-                // consolidada depois); pós-handoff (PJ ou PF) fica em silêncio total —
-                // nunca mais envia a mensagem-padrão "Recebi seu arquivo" por mídia isolada.
-                if (shouldDeferForBurst(_docSession)) {
-                  await scheduleBurst(getRedis(), from);
-                  console.log(`[Burst] ⏳ agregando turno (documento) +${from}`);
+                if (!_docSession.handoffDone) {
+                  // Arquivo que o agente não interpreta (Word, zip, planilha…): a necessidade de
+                  // humano está clara — encaminha agora, com o estado gravado antes do aviso.
+                  _docReply = await commitHandoff(from, _docSession, {
+                    reason: "midia_nao_interpretada",
+                    trigger: "document_upload",
+                    summary: `Arquivo enviado: ${_docFilename}`.slice(0, 200),
+                  });
+                } else {
+                  // Pós-handoff (PJ ou PF): silêncio total — nunca mais a mensagem-padrão por mídia isolada.
+                  await saveSession(from, _docSession);
                 }
-
-                await saveSession(from, _docSession);
                 if (_docStorageKey) {
                   console.log(`[Doc] salvo no histórico com mediaStorageKey`);
                 } else {
                   console.log(`[Doc] salvo no histórico sem arquivo (download/R2 falhou)`);
                 }
-                delete _docSession._stopFlow;
                 throw new Error("STOP_FLOW");
               });
             } catch (_e) {
-              if (_e.message === "STOP_FLOW") continue;
+              if (_e.message === "STOP_FLOW") {
+                if (_docReply) await dispatchAgentReply(from, _docReply);
+                continue;
+              }
               console.error("[Doc/window] ❌", _e.message);
-              // Fallback de erro real (ex.: lock/Redis) — mantém o aviso genérico
-              // apenas quando algo deu errado de verdade, nunca no caminho normal.
-              await sendTextMessage(from, "Recebi seu arquivo 📎 Vou passar para a equipe dar uma olhada 🤝");
+              // Falha real (lock/Redis): registra o encaminhamento ANTES de prometer a equipe.
+              const _docFallback = await recoverFromAgentError(from, _e, {
+                reason: "midia_nao_interpretada", trigger: "document_failed",
+                replyText: "Recebi seu arquivo 📎 Já passei para a equipe dar uma olhada 🤝",
+              });
+              if (_docFallback) await dispatchAgentReply(from, _docFallback);
             }
             continue;
           }
@@ -3028,6 +3377,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
               }
             } catch (err) {
               console.error("[Button] ❌", err.message);
+              buttonReply = await recoverFromAgentError(from, err);
             }
 
             if (buttonReply) await dispatchAgentReply(from, buttonReply);
@@ -3085,6 +3435,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
               }
             } catch (err) {
               console.error("[InteractiveButton] ❌", err.message);
+              reply = await recoverFromAgentError(from, err);
             }
 
             if (reply) await sendTextMessage(from, reply);
@@ -3116,7 +3467,9 @@ async function handleIncomingMessage(req, res, body = req.body) {
               }
             } catch (err) {
               console.error("[Agente] ❌", err.message);
-              reply = "Desculpe, tive um problema técnico. Nossa equipe vai te atender em breve 🤝";
+              // Antes: "Nossa equipe vai te atender em breve" SEM encaminhamento nenhum.
+              // Agora: tenta registrar o encaminhamento; só promete se ele persistir.
+              reply = await recoverFromAgentError(from, err);
             }
 
             if (reply === null) {
@@ -3216,6 +3569,7 @@ async function sendWhatsAppMessage(to, messageFields, historyRef) {
   const data = await res.json();
   if (!res.ok) {
     console.error(`[Send] ❌ Meta erro ${data?.error?.code}: ${data?.error?.message}`);
+    logEventNow(to, "message_send_failed", { code: data?.error?.code ?? null, kind: messageFields?.type || null });
     return;
   }
 
@@ -3305,4 +3659,9 @@ async function sendInteractivePfPjButtons(to, historyRef) {
 // runAgentCompletion/sendTextMessage aqui. O default export (handler do
 // webhook) continua inalterado para a Meta/Vercel.
 // ============================================================
-export { getRedis, loadSession, saveSession, runAgentCompletion, sendTextMessage };
+export {
+  getRedis, loadSession, saveSession, sendTextMessage, dispatchAgentReply,
+  runAgentCompletion, prepareAgentCall, requestAgentDecision, applyAgentDecision,
+  pendingUserTurn, commitHandoff, recoverFromAgentError, HandoffPersistError,
+  detectExplicitHumanRequest,
+};

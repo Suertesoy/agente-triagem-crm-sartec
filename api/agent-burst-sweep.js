@@ -4,52 +4,276 @@
 //
 // Disparado por um Vercel Cron Job de 1 em 1 minuto (ver "crons" em
 // vercel.json). Não guarda nenhuma lógica de negócio própria — só decide
-// QUANDO um turno pendente já pode ser respondido e delega a geração da
-// resposta a runAgentCompletion() (api/webhook.js), a mesma função usada
-// para a resposta imediata (ex.: dúvida operacional PF pós-handoff).
+// QUANDO um turno pendente já pode ser respondido e delega a decisão ao
+// agente (api/webhook.js), a mesma usada para a resposta imediata.
 //
 // Segurança: exige SEMPRE o header Authorization: Bearer <CRON_SECRET> —
 // enviado automaticamente pelo Vercel em toda invocação de cron quando a env
 // var CRON_SECRET existe no projeto (docs oficiais de Cron Jobs). Falha
 // fechada: sem CRON_SECRET configurado (>= 16 caracteres) o endpoint responde
 // 503 e NÃO executa — nunca roda anonimamente.
+//
+// Fechamento em TRÊS fases, para nunca segurar o lock da sessão durante a
+// chamada ao modelo nem durante o envio ao WhatsApp:
+//   1. (lock)   valida o turno, carrega a sessão, prepara a chamada;
+//   2. (sem lock) pergunta ao modelo;
+//   3. (lock)   revalida (mensagem nova? humano assumiu?) e só então aplica o
+//               resultado e consome o turno;
+//   4. (sem lock) envia — assim o vínculo do ID da Meta com a mensagem pode
+//               adquirir o lock normalmente (antes era um auto-deadlock que
+//               deixava 79% das respostas sem status de entrega).
 // ============================================================
 
 import {
   getPendingBurstPhones,
   getBurstRecord,
   clearBurst,
+  removeOrphanPending,
+  recordBurstAttempt,
 } from "../lib/agent-burst.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { cronAuthStatus } from "../lib/auth/guard.js";
-import { getRedis, loadSession, runAgentCompletion, sendTextMessage } from "./webhook.js";
+import { deterministicHandoffTrigger } from "../lib/agent/handoff.js";
+import { ACTORS, logEventNow, recordEvent } from "../lib/agent/events.js";
+import {
+  getRedis,
+  loadSession,
+  saveSession,
+  dispatchAgentReply,
+  prepareAgentCall,
+  requestAgentDecision,
+  applyAgentDecision,
+  commitHandoff,
+  pendingUserTurn,
+  detectExplicitHumanRequest,
+} from "./webhook.js";
+
+// Turno que ficou pendente além disso (cron parado) não recebe resposta tardia
+// com contexto velho: vai direto para a fila humana.
+const STALE_BURST_MS = 30 * 60 * 1000;
+const MAX_ATTEMPTS = 3;
+// Triagem sem atividade há mais que isto vira "Solicitação incompleta" (persistido aqui,
+// com lock — antes o GET /api/queue gravava isso sem lock).
+const TRIAGE_INACTIVE_MS = 5 * 60 * 1000;
+const TRIAGE_SCAN_EVERY_S = 240;
+
+export const SWEEP_HEARTBEAT_KEY = "crm-health:lastSweep";
 
 /**
- * Processa um único telefone com burst pendente. Sempre roda por baixo do
- * lock de sessão — se uma mensagem nova chegou entre o SMEMBERS e o lock,
- * relê o registro fresco e desiste (generation/dueAt mudaram) em vez de
- * responder com contexto desatualizado ou duplicar uma resposta que outra
- * invocação já está gerando.
+ * Fecha o turno pendente de UM telefone. Retorna o resultado:
+ * "processed" | "not_due" | "orphan" | "already_handled" | "discarded" |
+ * "stale_to_human" | "retry" | "escalated" | "nothing_to_answer"
  */
-async function processPendingPhone(redis, phone, now) {
-  await withSessionLock(redis, phone, async () => {
+async function closeBurst(redis, phone, now) {
+  // ── Fase 1 (lock): validar e preparar ──────────────────────────────────────
+  const plan = await withSessionLock(redis, phone, async () => {
     const fresh = await getBurstRecord(redis, phone);
-    if (!fresh) return; // já consumido por outra invocação/trigger imediato
-
-    if (fresh.dueAt > now) return; // uma mensagem nova estendeu o turno — próxima passada do cron cuida
-
-    // Consome ANTES de gerar a resposta: se uma mensagem nova chegar durante a
-    // chamada à Anthropic (pode levar alguns segundos), ela inicia um burst
-    // NOVO (novo firstMessageAt) em vez de ser silenciosamente engolida por
-    // este fechamento.
-    await clearBurst(redis, phone);
+    if (!fresh) {
+      await removeOrphanPending(redis, phone);
+      return { kind: "orphan" };
+    }
+    if (fresh.dueAt > now) return { kind: "not_due" }; // uma mensagem nova estendeu o turno
 
     const session = await loadSession(phone);
-    if (session.handoffDone) return; // virou irrelevante nesse meio-tempo (ex.: PJ instantâneo)
+    if (session.handoffDone) {
+      await clearBurst(redis, phone); // virou irrelevante (humano assumiu / PJ instantâneo)
+      return { kind: "already_handled" };
+    }
 
-    const reply = await runAgentCompletion(phone, session);
-    if (reply) await sendTextMessage(phone, reply);
+    // Cron parado: não responde tarde com contexto velho; a conversa vai para a fila humana.
+    if (now - fresh.dueAt > STALE_BURST_MS) {
+      await commitHandoff(phone, session, {
+        reason: "atraso_assistente",
+        trigger: "burst_stale",
+        noMessage: true,
+      });
+      await clearBurst(redis, phone);
+      logEventNow(phone, "burst_expired_to_human", { lateSeconds: Math.round((now - fresh.dueAt) / 1000) });
+      return { kind: "stale_to_human" };
+    }
+
+    const prep = await prepareAgentCall(phone, session, {});
+    if (!prep.messages) {
+      await clearBurst(redis, phone);
+      return { kind: "nothing_to_answer" };
+    }
+    return {
+      kind: "run",
+      generation: fresh.generation,
+      histLen: session.history.length,
+      messages: prep.messages,
+      effectiveText: prep.effectiveText,
+      attempts: fresh.attempts || 0,
+    };
   });
+  if (plan.kind !== "run") return plan.kind;
+
+  // ── Fase 2 (sem lock): modelo ──────────────────────────────────────────────
+  let outcome;
+  try {
+    outcome = await requestAgentDecision(plan.messages);
+  } catch (err) {
+    const attempts = await recordBurstAttempt(redis, phone);
+    console.error(`[BurstSweep] ⚠️ modelo falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${err.message}`);
+    if (attempts < MAX_ATTEMPTS) return "retry"; // o turno continua pendente
+    // Esgotou as tentativas: encaminha para a equipe (estado gravado antes do aviso).
+    const escalated = await withSessionLock(redis, phone, async () => {
+      const session = await loadSession(phone);
+      if (session.handoffDone) { await clearBurst(redis, phone); return null; }
+      const reply = await commitHandoff(phone, session, { reason: "erro_tecnico", trigger: "agent_unavailable" });
+      await clearBurst(redis, phone);
+      return reply;
+    });
+    if (escalated) await dispatchAgentReply(phone, escalated);
+    return "escalated";
+  }
+
+  // ── Fase 3 (lock): revalidar e aplicar ────────────────────────────────────
+  const applied = await withSessionLock(redis, phone, async () => {
+    const rec = await getBurstRecord(redis, phone);
+    if (!rec) return { discarded: "burst_gone" }; // consumido por outra invocação
+    const session = await loadSession(phone);
+    if (session.handoffDone) {
+      await clearBurst(redis, phone);
+      return { discarded: "already_handled" };
+    }
+    if (rec.generation !== plan.generation || session.history.length !== plan.histLen) {
+      // Chegou mensagem nova durante a chamada ao modelo: a resposta ficou velha.
+      return { discarded: "stale_result" };
+    }
+
+    await prepareAgentCall(phone, session, {}); // reaplica herança de clientType na sessão atual
+    const turnText = pendingUserTurn(session).text;
+    const forced = deterministicHandoffTrigger(turnText, { explicitHuman: detectExplicitHumanRequest(turnText) });
+    const reply = await applyAgentDecision(phone, session, outcome, {
+      effectiveText: plan.effectiveText,
+      forcedTrigger: forced,
+    });
+    await clearBurst(redis, phone); // só depois de aplicado e gravado
+    return { reply };
+  });
+
+  if (applied.discarded) {
+    console.log(`[BurstSweep] ↩️ resultado descartado +${phone}: ${applied.discarded}`);
+    return "discarded";
+  }
+
+  // ── Envio (sem lock) ──────────────────────────────────────────────────────
+  if (applied.reply) await dispatchAgentReply(phone, applied.reply);
+  return "processed";
+}
+
+/**
+ * Marca como "triagem_incompleta" as conversas ativas paradas há > 5 min.
+ * Roda no máximo a cada ~4 min (SET NX), POR BAIXO do lock de cada sessão.
+ */
+async function markStaleTriage(redis, now) {
+  const gate = await redis.set("crm-health:triageScanAt", String(now), "NX", "EX", TRIAGE_SCAN_EVERY_S);
+  if (!gate) return 0;
+
+  const keys = [];
+  let cursor = "0";
+  do {
+    const [next, found] = await redis.scan(cursor, "MATCH", "sartec:*", "COUNT", 200);
+    cursor = next;
+    for (const k of found) {
+      if (/^sartec:(archive|contact|feedback|burst|settings|metrics|pending_status|pipelineOrder)/.test(k)) continue;
+      if (k.includes(":archive:") || k.includes(":contact:") || k.includes(":feedback:")) continue;
+      keys.push(k);
+    }
+  } while (cursor !== "0");
+  if (!keys.length) return 0;
+
+  const values = await redis.mget(...keys);
+  let marked = 0;
+  for (let i = 0; i < keys.length && marked < 50; i++) {
+    if (!values[i]) continue;
+    let s;
+    try { s = JSON.parse(values[i]); } catch { continue; }
+    if (!Array.isArray(s.history) || !s.history.length) continue;
+    if ((s.status || "ativo") !== "ativo" || s.handoffDone) continue;
+    const last = s.lastActivityAt ? new Date(s.lastActivityAt).getTime() : null;
+    if (!last || now - last <= TRIAGE_INACTIVE_MS) continue;
+    if (!s.history.some((m) => m.role === "user")) continue;
+
+    const phone = keys[i].replace("sartec:", "");
+    try {
+      await withSessionLock(redis, phone, async () => {
+        const session = await loadSession(phone);
+        // Reconfere por baixo do lock: pode ter havido handoff/atividade desde o MGET.
+        if ((session.status || "ativo") !== "ativo" || session.handoffDone) return;
+        const lastAct = session.lastActivityAt ? new Date(session.lastActivityAt).getTime() : null;
+        if (!lastAct || Date.now() - lastAct <= TRIAGE_INACTIVE_MS) return;
+        session.status = "triagem_incompleta";
+        session.triageVisible = true;
+        recordEvent(session, "triage_incomplete", { actor: ACTORS.system(), reason: "inactive_5min" });
+        await saveSession(phone, session);
+        marked++;
+      }, { attempts: 4 });
+    } catch (err) {
+      console.error(`[BurstSweep] ⚠️ marcação de triagem +${phone}: ${err.message}`);
+    }
+  }
+  return marked;
+}
+
+function sweepPasses() {
+  const env = Number(process.env.BURST_SWEEP_PASSES);
+  if (Number.isInteger(env) && env >= 1 && env <= 4) return env;
+  // Na Vercel o cron dispara de 1 em 1 minuto; duas passadas por invocação
+  // (t=0 e t=30s) reduzem à metade o atraso do desalinhamento com o relógio.
+  return process.env.VERCEL ? 2 : 1;
+}
+
+function passGapMs() {
+  const v = Number(process.env.BURST_SWEEP_PASS_GAP_MS);
+  return Number.isFinite(v) && v >= 0 ? v : 30000;
+}
+
+async function runPass(redis) {
+  const now = Date.now();
+  const phones = await getPendingBurstPhones(redis);
+
+  const counts = { processed: 0, skipped: 0, orphans: 0, stale: 0, retried: 0, discarded: 0 };
+  const errors = [];
+
+  for (const phone of phones) {
+    try {
+      const result = await closeBurst(redis, phone, now);
+      if (result === "processed" || result === "escalated") counts.processed++;
+      else if (result === "orphan") counts.orphans++;
+      else if (result === "stale_to_human") counts.stale++;
+      else if (result === "retry") counts.retried++;
+      else if (result === "discarded") counts.discarded++;
+      else counts.skipped++;
+    } catch (err) {
+      console.error(`[BurstSweep] ❌ +${phone}: ${err.message}`);
+      errors.push({ phone, error: err.message });
+      try { await recordBurstAttempt(redis, phone); } catch { /* best-effort */ }
+    }
+  }
+
+  let triageMarked = 0;
+  try { triageMarked = await markStaleTriage(redis, now); }
+  catch (err) { console.error(`[BurstSweep] ⚠️ varredura de triagem: ${err.message}`); }
+
+  // Heartbeat: permite ao painel avisar quando o cron para (foram 47 dias sem ninguém notar).
+  try {
+    await redis.set(
+      SWEEP_HEARTBEAT_KEY,
+      JSON.stringify({ at: now, pending: phones.length, ...counts, errors: errors.length, triageMarked }),
+      "EX", 86400
+    );
+  } catch (err) {
+    console.error(`[BurstSweep] ⚠️ heartbeat: ${err.message}`);
+  }
+
+  console.log(
+    `[BurstSweep] ✅ pendentes=${phones.length} processados=${counts.processed} adiados=${counts.skipped}` +
+    ` órfãos=${counts.orphans} atrasados=${counts.stale} novas_tentativas=${counts.retried}` +
+    ` descartados=${counts.discarded} erros=${errors.length} triagem_marcada=${triageMarked}`
+  );
+  return { pending: phones.length, ...counts, errors, triageMarked };
 }
 
 export default async function handler(req, res) {
@@ -66,25 +290,19 @@ export default async function handler(req, res) {
   }
 
   const redis = getRedis();
-  const now = Date.now();
-  const phones = await getPendingBurstPhones(redis);
-
-  let processed = 0;
-  let skipped = 0;
+  const passes = sweepPasses();
+  let last = null;
   const errors = [];
+  let pending = 0, processed = 0, skipped = 0;
 
-  for (const phone of phones) {
-    try {
-      const before = await getBurstRecord(redis, phone);
-      if (!before || before.dueAt > now) { skipped++; continue; }
-      await processPendingPhone(redis, phone, now);
-      processed++;
-    } catch (err) {
-      console.error(`[BurstSweep] ❌ +${phone}: ${err.message}`);
-      errors.push({ phone, error: err.message });
-    }
+  for (let p = 0; p < passes; p++) {
+    if (p > 0) await new Promise((r) => setTimeout(r, passGapMs()));
+    last = await runPass(redis);
+    pending = Math.max(pending, last.pending);
+    processed += last.processed;
+    skipped += last.skipped;
+    errors.push(...last.errors);
   }
 
-  console.log(`[BurstSweep] ✅ pendentes=${phones.length} processados=${processed} adiados=${skipped} erros=${errors.length}`);
-  return res.status(200).json({ ok: true, pending: phones.length, processed, skipped, errors });
+  return res.status(200).json({ ok: true, pending, processed, skipped, errors, passes });
 }

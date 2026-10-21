@@ -22,6 +22,12 @@
     "api/send.js": {
       "includeFiles": "node_modules/ffmpeg-static/**",
       "maxDuration": 20
+    },
+    "api/agent-burst-sweep.js": {
+      "maxDuration": 60
+    },
+    "api/webhook.js": {
+      "maxDuration": 60
     }
   },
   "crons": [
