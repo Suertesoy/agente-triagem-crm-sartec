@@ -45,6 +45,13 @@ export default class FakeRedis {
     return "OK";
   }
 
+  async ttl(key) {
+    purgeExpired(key);
+    if (!store.has(key)) return -2;
+    if (!expiresAt.has(key)) return -1;
+    return Math.max(0, Math.ceil((expiresAt.get(key) - now()) / 1000));
+  }
+
   async del(...keys) {
     let n = 0;
     for (const k of keys) {
