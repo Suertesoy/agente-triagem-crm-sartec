@@ -11,6 +11,7 @@
 import Redis from "ioredis";
 import { deleteMedia as r2Delete } from "./_lib/media-storage.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -137,11 +138,7 @@ async function handler(req, res) {
   // ── Salvar sessão preservando TTL ───────────────────────────────────────────
   const updated = JSON.stringify(session);
   try {
-    if (ttl > 0) {
-      await redis.setex(redisKey, ttl, updated);
-    } else {
-      await redis.set(redisKey, updated);
-    }
+    await persistSession(redis, phone, session, { ttl: ttl > 0 ? ttl : null, legacyCommand: ttl > 0 ? "setex" : null });
   } catch (saveErr) {
     console.error("[delete-media] failed to save session:", saveErr.message);
     return res.status(500).json({ error: "Erro ao salvar sessão após remoção" });

@@ -14,6 +14,7 @@ import {
 } from "./_lib/feedback-service.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
+import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -133,7 +134,7 @@ async function handler(req, res) {
         ? session.pendingPostSaleFeedbacks.slice()
         : [];
 
-      await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       flushEvents(phone, session);
     });
 
@@ -214,7 +215,7 @@ async function handler(req, res) {
           }
 
           if (changed) {
-            await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+            await persistSession(redis, phone, session, { ttl: SESSION_TTL });
           }
         });
       }

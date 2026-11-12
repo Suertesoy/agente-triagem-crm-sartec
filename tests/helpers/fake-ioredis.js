@@ -6,7 +6,23 @@ const expiresAt = new Map();
 const sets = new Map();
 const lists = new Map();
 const zsets = new Map();
+const hashes = new Map();
 let clockOffsetMs = 0;
+let evalChain = Promise.resolve();
+
+// Gate D: alguns testes (migrador/reconciliador/catch-up) precisam de um
+// estado limpo por teste, já que os Maps acima são module-level (compartilhados
+// por todo `new FakeRedis()` dentro do MESMO arquivo de teste). Opt-in — não
+// muda nenhum comportamento existente para quem nunca chama isto.
+export function resetFakeRedisState() {
+  store.clear();
+  expiresAt.clear();
+  sets.clear();
+  lists.clear();
+  zsets.clear();
+  hashes.clear();
+  clockOffsetMs = 0;
+}
 
 function now() {
   return Date.now() + clockOffsetMs;
@@ -28,6 +44,9 @@ function globToRegExp(glob) {
 export default class FakeRedis {
   constructor(_url, _opts) {}
   on() {}
+  async connect() {}
+  async quit() { return "OK"; }
+  disconnect() {}
 
   async get(key) {
     purgeExpired(key);
@@ -62,10 +81,16 @@ export default class FakeRedis {
     return n;
   }
 
+  // atômico como no Redis real (sem await entre a leitura e a escrita)
   async incr(key) {
-    const next = Number(await this.get(key) || 0) + 1;
-    await this.set(key, String(next));
+    purgeExpired(key);
+    const next = Number(store.has(key) ? store.get(key) : 0) + 1;
+    store.set(key, String(next));
     return next;
+  }
+
+  async setex(key, seconds, value) {
+    return this.set(key, value, "EX", seconds);
   }
 
   async pexpire(key, ttlMs) {
@@ -95,45 +120,71 @@ export default class FakeRedis {
     return removed;
   }
 
+  // Lua é atômico no Redis: serializa os scripts para que chamadas concorrentes não se entrelacem no fake.
   async eval(script, numberOfKeys, ...args) {
+    const run = evalChain.then(() => this.#evalNow(script, numberOfKeys, args));
+    evalChain = run.catch(() => {});
+    return run;
+  }
+
+  async #evalNow(script, numberOfKeys, args) {
     const keys = args.slice(0, numberOfKeys);
     const argv = args.slice(numberOfKeys);
-    if (script.includes("crm-shadow:commit-v2")) {
+    const itemRevision = (raw) => {
+      const m = /^\{"shadowRevision":(\d+),/.exec(raw);
+      if (m) return m[1];
+      try { return String(JSON.parse(raw).shadowRevision); } catch { return null; }
+    };
+    if (script.includes("crm-shadow:commit-v3")) {
+      // Emula o Lua v3: o item NÃO é decodificado/recodificado — só o marcador de revisão é substituído por texto.
+      const PREFIX = '{"shadowRevision":@@REV@@,';
+      const entityCount = Number(argv[2]);
+      if (!(entityCount >= 1)) throw new Error("entity count must be positive");
+      for (let index = 0; index < entityCount; index += 1) {
+        if (!argv[3 + index * 2].startsWith(PREFIX)) throw new Error("outbox item without revision placeholder");
+      }
       const revision = await this.incr(keys[0]);
       if (argv[1] === "keep") await this.set(keys[1], argv[0], "KEEPTTL");
       else if (argv[1]) await this.set(keys[1], argv[0], "EX", argv[1]);
       else await this.set(keys[1], argv[0]);
-      const entityCount = Number(argv[2]);
       for (let index = 0; index < entityCount; index += 1) {
-        const item = JSON.parse(argv[3 + index * 2]);
+        const raw = argv[3 + index * 2];
         const member = argv[4 + index * 2];
-        item.shadowRevision = revision;
         await this.set(keys[3 + index * 2], String(revision));
-        await this.set(keys[4 + index * 2], JSON.stringify(item));
+        await this.set(keys[4 + index * 2], `{"shadowRevision":${revision},${raw.slice(PREFIX.length)}`);
         await this.sadd(keys[2], member);
       }
       return revision;
     }
-    if (script.includes("crm-shadow:remove-v1")) {
+    if (script.includes("crm-shadow:remove-v2")) {
       const raw = await this.get(keys[0]);
       if (!raw) {
         await this.srem(keys[1], argv[1]);
+        await this.hdel(keys[2], argv[1]);
+        await this.hdel(keys[3], argv[1]);
         return 0;
       }
-      if (String(JSON.parse(raw).shadowRevision) !== argv[0]) return 0;
+      if (itemRevision(raw) !== argv[0]) return 0;
       await this.del(keys[0]);
       await this.srem(keys[1], argv[1]);
+      await this.hdel(keys[2], argv[1]);
+      await this.hdel(keys[3], argv[1]);
       return 1;
     }
-    if (script.includes("crm-shadow:failure-v1")) {
+    if (script.includes("crm-shadow:failure-v2")) {
       const raw = await this.get(keys[0]);
       if (!raw) return 0;
-      const item = JSON.parse(raw);
-      if (String(item.shadowRevision) !== argv[0]) return 0;
-      item.attempts = (item.attempts || 0) + 1;
-      item.lastError = argv[1];
-      await this.set(keys[0], JSON.stringify(item));
-      return 1;
+      if (itemRevision(raw) !== argv[0]) return 0;
+      let attempts = 0;
+      const current = await this.hget(keys[1], argv[2]);
+      if (current) {
+        const [rev, count] = current.split(":");
+        if (rev === argv[0]) attempts = Number(count);
+      }
+      attempts += 1;
+      await this.hset(keys[1], argv[2], `${argv[0]}:${attempts}`);
+      await this.hset(keys[2], argv[2], argv[1]);
+      return attempts;
     }
     if (script.includes("redis-lock:renew-v1")) {
       if (await this.get(keys[0]) !== argv[0]) return 0;
@@ -142,6 +193,37 @@ export default class FakeRedis {
     if (numberOfKeys !== 1) throw new Error("FakeRedis.eval não reconheceu o script");
     if (await this.get(keys[0]) !== argv[0]) return 0;
     return this.del(keys[0]);
+  }
+
+  async hset(key, field, value) {
+    if (!hashes.has(key)) hashes.set(key, new Map());
+    const isNew = !hashes.get(key).has(field);
+    hashes.get(key).set(field, String(value));
+    return isNew ? 1 : 0;
+  }
+
+  async hget(key, field) {
+    return hashes.get(key)?.get(field) ?? null;
+  }
+
+  async hdel(key, ...fields) {
+    let n = 0;
+    for (const f of fields) if (hashes.get(key)?.delete(f)) n += 1;
+    return n;
+  }
+
+  async hincrby(key, field, by) {
+    const next = Number(await this.hget(key, field) || 0) + Number(by);
+    await this.hset(key, field, String(next));
+    return next;
+  }
+
+  async hgetall(key) {
+    return Object.fromEntries(hashes.get(key) || []);
+  }
+
+  async scard(key) {
+    return sets.get(key)?.size ?? 0;
   }
 
   async mget(...keys) {
@@ -253,6 +335,7 @@ export default class FakeRedis {
     sets.clear();
     lists.clear();
     zsets.clear();
+    hashes.clear();
     clockOffsetMs = 0;
   }
 

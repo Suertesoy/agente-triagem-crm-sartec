@@ -33,6 +33,7 @@ import {
 } from "../lib/agent-burst.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { cronAuthStatus } from "../lib/auth/guard.js";
+import { runShadowMaintenance } from "../lib/crm-shadow-write/maintenance.js";
 import { deterministicHandoffTrigger } from "../lib/agent/handoff.js";
 import { ACTORS, logEventNow, recordEvent } from "../lib/agent/events.js";
 import {
@@ -290,6 +291,8 @@ export default async function handler(req, res) {
   }
 
   const redis = getRedis();
+  // Dual-write (Gate F): drain da outbox em paralelo, com orçamento de tempo. Flags desligadas => null, sem nenhuma chamada.
+  const shadowPromise = runShadowMaintenance(redis).catch(() => null);
   const passes = sweepPasses();
   let last = null;
   const errors = [];
@@ -304,5 +307,6 @@ export default async function handler(req, res) {
     errors.push(...last.errors);
   }
 
-  return res.status(200).json({ ok: true, pending, processed, skipped, errors, passes });
+  const shadow = await shadowPromise;
+  return res.status(200).json({ ok: true, pending, processed, skipped, errors, passes, ...(shadow ? { shadow } : {}) });
 }

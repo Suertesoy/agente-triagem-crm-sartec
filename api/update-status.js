@@ -7,6 +7,7 @@ import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
+import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -79,7 +80,7 @@ async function handler(req, res) {
         console.log(`[update-status] 🔄 Reabertura: +${phone}`);
       }
 
-      await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       flushEvents(phone, session);
       savedSession = session;
     });

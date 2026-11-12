@@ -28,6 +28,7 @@ import { DECISION_TOOL, DECISION_TOOL_NAME, extractDecision, extractText } from 
 import {
   ACTORS, discardPendingEvents, ensureCycle, flushEvents, logEventNow, phoneRef, recordEvent,
 } from "../lib/agent/events.js";
+import { persistSession, persistContact } from "../lib/crm-shadow-write/persist-session.js";
 
 // ============================================================
 // REDIS
@@ -423,12 +424,7 @@ async function loadSession(phone) {
 async function writeSession(phone, session) {
   session.lastDate       = todayDate();
   session.lastActivityAt = new Date().toISOString();
-  await getRedis().set(
-    `sartec:${phone}`,
-    JSON.stringify(session),
-    "EX",
-    SESSION_TTL
-  );
+  await persistSession(getRedis(), phone, session, { ttl: SESSION_TTL });
 }
 
 async function touchContact(phone, session) {
@@ -607,7 +603,7 @@ async function upsertContact(redis, phone, incoming) {
       lastPipelineStatus:     incoming.lastPipelineStatus     || prev.lastPipelineStatus     || "",
       updatedAt:              now,
     };
-    await redis.set(key, JSON.stringify(updated));
+    await persistContact(redis, phone, updated);
   } catch (err) {
     console.error("[Contact] ❌ upsertContact:", err.message);
   }
@@ -2789,7 +2785,7 @@ async function handleDeliveryStatus(s) {
                 injectFailedTemplateEvent(latestSession, msgId, statusAt, errors);
               }
               latestSession.history = latestHistory;
-              await redis.set(sessionKey, JSON.stringify(latestSession), "EX", SESSION_TTL);
+              await persistSession(redis, phone, latestSession, { ttl: SESSION_TTL, previous: latestRaw });
               const isReMsg = reMsg.messageType === "template" || reMsg.sentByTemplate;
               if (status === "failed") {
                 logTemplateFailure(phone, msgId, normalizeMetaStatusError(errors), "recheck");
@@ -2823,7 +2819,7 @@ async function handleDeliveryStatus(s) {
             );
             if (appliedByMsgId) {
               injectFailedTemplateEvent(freshSession, msgId, statusAt, errors);
-              await redis.set(sessionKey, JSON.stringify(freshSession), "EX", SESSION_TTL);
+              await persistSession(redis, phone, freshSession, { ttl: SESSION_TTL, previous: freshRaw });
             }
           }
         } catch (err) {
@@ -2847,7 +2843,7 @@ async function handleDeliveryStatus(s) {
     }
 
     session.history = history;
-    await redis.set(sessionKey, JSON.stringify(session), "EX", SESSION_TTL);
+    await persistSession(redis, phone, session, { ttl: SESSION_TTL, previous: raw });
 
     const isTemplate = msg.messageType === "template" || msg.sentByTemplate;
     if (isTemplate) {
