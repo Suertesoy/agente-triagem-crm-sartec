@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import FakeRedis from "./helpers/fake-ioredis.js";
 import {
-  CSV_COLUMNS, assertOutsideRepo, buildExportRow, collectOpenConversations, displayStatus, toCsv, writeExport,
+  CSV_COLUMNS, verifyExport, assertOutsideRepo, buildExportRow, collectOpenConversations, displayStatus, toCsv, writeExport,
 } from "../scripts/export-open-conversations.js";
 
 const NOW = Date.parse("2026-11-13T15:00:00.000Z");
@@ -101,5 +101,29 @@ test("saída: recusa pasta dentro do repositório; grava CSV/JSON/dump/manifesto
     const manifest = JSON.parse(await readFile(path.join(dir, names.find((n) => n.startsWith("MANIFESTO"))), "utf8"));
     assert.equal(Object.keys(manifest.arquivos).length, 4);
     assert.ok(Object.values(written.files).every((f) => /^[0-9a-f]{64}$/.test(f.sha256)));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("verify: confere hashes e contagens; detecta arquivo adulterado e o manifesto carrega a identidade do canal", async () => {
+  const { writeFile } = await import("node:fs/promises");
+  const redis = new FakeRedis();
+  await seed(redis, "5512900000001", { status: "aguardando_humano", history: [m("user", "preciso de lista", "2026-11-13T13:00:00.000Z")] }, { whatsappName: "A" });
+  await seed(redis, "5512900000002", { status: "resolvido", history: [m("user", "ok", "2026-11-13T10:00:00.000Z")] });
+  const result = await collectOpenConversations(redis, { now: NOW, collectDump: true });
+  const dir = await mkdtemp(path.join(os.tmpdir(), "sartec-verify-"));
+  try {
+    await writeExport(dir, result, { fullDump: true, now: new Date(NOW), channel: { numeroComercial: "5512000000000", rotulo: "cloud_api" } });
+    const ok = await verifyExport(dir);
+    assert.equal(ok.ok, true, JSON.stringify(ok.problems));
+    assert.equal(ok.counts.sessions, 2);
+    assert.equal(ok.counts.json, 1);
+    const names = await readdir(dir);
+    const manifest = JSON.parse(await readFile(path.join(dir, names.find((n) => n.startsWith("MANIFESTO"))), "utf8"));
+    assert.equal(manifest.canal.rotulo, "cloud_api");
+    assert.equal(manifest.contagens.sessoes, 2);
+    await writeFile(path.join(dir, names.find((n) => n.startsWith("sessions-"))), "adulterado\n");
+    const bad = await verifyExport(dir);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.problems.some((p) => /sha256|inválida/.test(p)));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

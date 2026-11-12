@@ -7,6 +7,8 @@
 //   REDIS_URL=... node scripts/export-open-conversations.js --out=D:/exportacao-sartec --apply     (grava CSV + JSON)
 //   ... --apply --full-dump                                                                          (grava também sessions.ndjson/contacts.ndjson)
 //   ... --apply --include-resolved-days=7                                                            (inclui resolvidos recentes)
+//   ... --apply --channel-number=55XXXXXXXXXXX --channel-phone-number-id=<id Meta> --channel-label=cloud_api   (grava a identidade do número comercial no manifesto)
+//   node scripts/export-open-conversations.js --verify=<pasta>                                       (confere hashes/contagens de uma exportação; só lê arquivos)
 //
 // Os arquivos contêm dados pessoais (telefones, nomes, mensagens): grave FORA do repositório (o script recusa --out dentro dele),
 // guarde com acesso restrito e apague quando deixar de ser necessário. Não imprime telefones no terminal (só contagens).
@@ -198,28 +200,65 @@ export function assertOutsideRepo(outDir) {
   return resolved;
 }
 
-export async function writeExport(outDir, { rows, stats, dump }, { fullDump = false, now = new Date() } = {}) {
+export async function writeExport(outDir, { rows, stats, dump }, { fullDump = false, now = new Date(), channel = null } = {}) {
   const dir = assertOutsideRepo(outDir);
   await mkdir(dir, { recursive: true });
   const stamp = now.toISOString().replace(/[:.]/g, "-");
   const files = {};
   const put = async (name, content) => { await writeFile(path.join(dir, name), content, "utf8"); files[name] = { bytes: Buffer.byteLength(content), sha256: sha256(content) }; };
   await put(`atendimentos-abertos-${stamp}.csv`, toCsv(rows));
-  await put(`atendimentos-abertos-${stamp}.json`, JSON.stringify({ geradoEm: now.toISOString(), estatisticas: stats, atendimentos: rows }, null, 2));
+  await put(`atendimentos-abertos-${stamp}.json`, JSON.stringify({ geradoEm: now.toISOString(), canal: channel, estatisticas: stats, atendimentos: rows }, null, 2));
   if (fullDump) {
     await put(`sessions-${stamp}.ndjson`, dump.sessions.map((s) => JSON.stringify(s)).join("\n") + "\n");
     await put(`contacts-${stamp}.ndjson`, dump.contacts.map((c) => JSON.stringify(c)).join("\n") + "\n");
   }
-  await put(`MANIFESTO-${stamp}.json`, JSON.stringify({ geradoEm: now.toISOString(), estatisticas: stats, arquivos: files }, null, 2));
+  await put(`MANIFESTO-${stamp}.json`, JSON.stringify({ geradoEm: now.toISOString(), canal: channel, estatisticas: stats, contagens: { atendimentosAbertos: rows.length, sessoes: dump.sessions.length, contatos: dump.contacts.length, aguardandoNossaResposta: rows.filter((r) => r.aguardando_nossa_resposta).length }, arquivos: files }, null, 2));
   return { dir, files };
+}
+
+/** Confere uma exportação já gravada (somente leitura de arquivos): hashes, JSON, contagens de linhas. */
+export async function verifyExport(dir) {
+  const { readFile, readdir } = await import("node:fs/promises");
+  const names = await readdir(dir);
+  const manifestName = names.filter((n) => n.startsWith("MANIFESTO-")).sort().at(-1);
+  if (!manifestName) throw new Error("MANIFESTO não encontrado");
+  const manifest = JSON.parse(await readFile(path.join(dir, manifestName), "utf8"));
+  const problems = [];
+  const counts = {};
+  for (const [name, meta] of Object.entries(manifest.arquivos)) {
+    let content;
+    try { content = await readFile(path.join(dir, name), "utf8"); } catch { problems.push(`${name}: ausente`); continue; }
+    if (sha256(content) !== meta.sha256) problems.push(`${name}: sha256 diverge`);
+    if (Buffer.byteLength(content) !== meta.bytes) problems.push(`${name}: tamanho diverge`);
+    if (name.endsWith(".json")) { try { const j = JSON.parse(content); if (j.atendimentos) counts.json = j.atendimentos.length; } catch { problems.push(`${name}: JSON inválido`); } }
+    if (name.endsWith(".ndjson")) {
+      const lines = content.split("\n").filter(Boolean);
+      for (const line of lines) { try { JSON.parse(line); } catch { problems.push(`${name}: linha inválida`); break; } }
+      counts[name.split("-")[0]] = lines.length;
+    }
+    if (name.endsWith(".csv")) counts.csv = content.replace(/^\uFEFF/, "").split("\r\n").filter(Boolean).length - 1;
+  }
+  const c = manifest.contagens || {};
+  if (counts.json !== undefined && counts.json !== c.atendimentosAbertos) problems.push("JSON x manifesto: atendimentos divergem");
+  if (counts.sessions !== undefined && counts.sessions !== c.sessoes) problems.push("sessions.ndjson x manifesto divergem");
+  if (counts.contacts !== undefined && counts.contacts !== c.contatos) problems.push("contacts.ndjson x manifesto divergem");
+  if (counts.csv !== undefined && counts.json !== undefined && counts.csv !== counts.json) problems.push("CSV x JSON divergem (verifique quebras de linha em células)");
+  return { ok: problems.length === 0, problems, counts, manifest: manifestName };
 }
 
 async function main() {
   const args = process.argv.slice(2);
   const flag = (name) => args.find((a) => a === `--${name}` || a.startsWith(`--${name}=`));
   const value = (name) => flag(name)?.split("=").slice(1).join("=");
+  if (flag("verify")) {
+    const result = await verifyExport(assertOutsideRepo(value("verify")));
+    console.log(`[export/verify] ${result.ok ? "OK" : "FALHOU"} manifesto=${result.manifest} contagens=${JSON.stringify(result.counts)}${result.problems.length ? ` problemas=${JSON.stringify(result.problems)}` : ""}`);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   const outDir = value("out");
   if (!outDir) throw new Error("informe --out=<pasta fora do repositório>");
+  const channel = value("channel-number") || value("channel-phone-number-id") ? { numeroComercial: value("channel-number") || null, phoneNumberId: value("channel-phone-number-id") || null, rotulo: value("channel-label") || "cloud_api", capturadoAte: new Date().toISOString() } : null;
   assertOutsideRepo(outDir);
   if (!process.env.REDIS_URL) throw new Error("REDIS_URL não configurada (use a URL do Redis do CRM; este script só lê).");
   const days = Number(value("include-resolved-days") || 0);
@@ -234,7 +273,7 @@ async function main() {
     console.log(`[export] sessões lidas=${stats.sessionsScanned} abertas/incluídas=${stats.included} aguardando_nossa_resposta=${rows.filter((r) => r.aguardando_nossa_resposta).length} `
       + `resolvidas_fora=${stats.excludedResolved} vazias=${stats.empty} ilegíveis=${stats.unreadable}`);
     if (!flag("apply")) return console.log("[export] dry-run: nada foi gravado (use --apply).");
-    const written = await writeExport(outDir, result, { fullDump: Boolean(flag("full-dump")) });
+    const written = await writeExport(outDir, result, { fullDump: Boolean(flag("full-dump")), channel });
     console.log(`[export] gravado em ${written.dir}: ${Object.keys(written.files).join(", ")}`);
   } finally {
     try { await redis.quit(); } catch { redis.disconnect(); }
