@@ -96,10 +96,10 @@ test("saída: recusa pasta dentro do repositório; grava CSV/JSON/dump/manifesto
   try {
     const written = await writeExport(dir, result, { fullDump: true, now: new Date(NOW) });
     const names = (await readdir(dir)).sort();
-    assert.equal(names.length, 5);
+    assert.equal(names.length, 6);
     assert.ok(names.some((n) => n.startsWith("sessions-") && n.endsWith(".ndjson")));
     const manifest = JSON.parse(await readFile(path.join(dir, names.find((n) => n.startsWith("MANIFESTO"))), "utf8"));
-    assert.equal(Object.keys(manifest.arquivos).length, 4);
+    assert.equal(Object.keys(manifest.arquivos).length, 5);
     assert.ok(Object.values(written.files).every((f) => /^[0-9a-f]{64}$/.test(f.sha256)));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -126,4 +126,23 @@ test("verify: confere hashes e contagens; detecta arquivo adulterado e o manifes
     assert.equal(bad.ok, false);
     assert.ok(bad.problems.some((p) => /sha256|inválida/.test(p)));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("full-dump inclui contatos SEM sessão e chaves auxiliares; ignora chaves de controle (só conta por classe) e preserva sessão ilegível em bruto", async () => {
+  const redis = recording();
+  await seed(redis, "5512900000001", { status: "aguardando_humano", history: [m("user", "preciso de lista", "2026-11-13T13:00:00.000Z")] }, { whatsappName: "A" });
+  await redis.set("sartec:contact:5512900000077", JSON.stringify({ phone: "5512900000077", whatsappName: "Só contato" }));
+  await redis.set("sartec:settings:pjLunchMode", JSON.stringify({ enabled: false }));
+  await redis.set("sartec:pipelineOrder", JSON.stringify({ "pf:novo": ["x"] }));
+  await redis.set("sartec:feedback:11111111-2222-3333-4444-555555555555", JSON.stringify({ id: "f1" }));
+  await redis.set("sartec:burst:5512900000001", "{}");
+  await redis.set("sartec:5512900000002", "{ilegivel");
+  redis.calls.length = 0;
+  const { dump, stats } = await collectOpenConversations(redis, { now: NOW, collectDump: true });
+  assert.equal(dump.sessions.length, 2);
+  assert.ok(dump.sessions.some((x) => x.raw === "{ilegivel"));
+  assert.equal(dump.contacts.length, 2, "inclui o contato sem sessão");
+  assert.equal(dump.extras.length, 3);
+  assert.equal(stats.ignoredByClass.burst, 1);
+  assert.ok(redis.calls.every((c) => ["scan", "mget", "get"].includes(c)));
 });

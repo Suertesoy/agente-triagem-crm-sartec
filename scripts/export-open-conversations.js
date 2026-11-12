@@ -20,6 +20,9 @@ import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OPEN_STATUSES = new Set(["aguardando_humano", "em_triagem", "triagem_incompleta"]);
+const CONTACT_KEY = /^sartec:contact:\d{8,15}$/;
+// chaves auxiliares de dados do negócio (não de controle): configurações, ordem do funil, respostas rápidas, registros de feedback
+const EXTRA_KEY = /^(sartec:settings:[A-Za-z]+|sartec:pipelineOrder|sartec:feedback:[0-9a-f-]{36})$/;
 const SKIP_KEY = /^sartec:(archive|contact|feedback|burst|settings|metrics|pending_status|pipelineOrder)/;
 const TRIAGE_INACTIVE_MS = 5 * 60 * 1000;
 const SNIPPET = 140;
@@ -142,19 +145,29 @@ export function sortRows(rows) {
 /** Varredura SOMENTE LEITURA. `redis` precisa de scan/mget (ioredis). Retorna { rows, stats, dump }. */
 export async function collectOpenConversations(redis, { now = Date.now(), includeResolvedDays = 0, collectDump = false, batchSize = 50 } = {}) {
   const keys = [];
+  const contactKeys = new Set();
+  const extraKeys = new Set();
+  const ignoredByClass = {};
   let cursor = "0";
   do {
     const [next, found] = await redis.scan(cursor, "MATCH", "sartec:*", "COUNT", 200);
     cursor = next;
     for (const key of found) {
-      if (SKIP_KEY.test(key) || key.includes(":archive:") || key.includes(":contact:") || key.includes(":feedback:")) continue;
+      if (CONTACT_KEY.test(key)) { contactKeys.add(key); continue; }
+      if (EXTRA_KEY.test(key)) { extraKeys.add(key); continue; }
+      if (SKIP_KEY.test(key) || key.includes(":archive:") || key.includes(":contact:") || key.includes(":feedback:")) {
+        const klass = key.split(":")[1] || "?";
+        ignoredByClass[klass] = (ignoredByClass[klass] || 0) + 1; // só contagem por classe (sem chaves)
+        continue;
+      }
       keys.push(key);
     }
   } while (cursor !== "0");
 
   const rows = [];
-  const dump = { sessions: [], contacts: [] };
-  const stats = { sessionsScanned: keys.length, unreadable: 0, empty: 0, included: 0, excludedResolved: 0, excludedOther: 0 };
+  const dump = { sessions: [], contacts: [], extras: [] };
+  const stats = { sessionsScanned: keys.length, contactKeys: contactKeys.size, extraKeys: extraKeys.size, ignoredByClass, unreadable: 0, empty: 0, included: 0, excludedResolved: 0, excludedOther: 0 };
+  const dumpedContacts = new Set();
   const resolvedCutoff = includeResolvedDays > 0 ? now - includeResolvedDays * 86_400_000 : null;
 
   for (let offset = 0; offset < keys.length; offset += batchSize) {
@@ -168,11 +181,15 @@ export async function collectOpenConversations(redis, { now = Date.now(), includ
       if (!values[i]) { stats.empty += 1; continue; }
       let session;
       let contact = null;
-      try { session = JSON.parse(values[i]); } catch { stats.unreadable += 1; continue; }
+      try { session = JSON.parse(values[i]); } catch {
+        stats.unreadable += 1;
+        if (collectDump) dump.sessions.push({ key: chunk[i], raw: values[i] }); // preserva o bruto mesmo ilegível
+        continue;
+      }
       try { contact = contactValues[i] ? JSON.parse(contactValues[i]) : null; } catch { contact = null; }
       if (collectDump) {
         dump.sessions.push({ key: chunk[i], value: session });
-        if (contact) dump.contacts.push({ key: `sartec:contact:${phones[i]}`, value: contact });
+        if (contact) { dump.contacts.push({ key: `sartec:contact:${phones[i]}`, value: contact }); dumpedContacts.add(`sartec:contact:${phones[i]}`); }
       }
       if (!Array.isArray(session.history) || session.history.length === 0) { stats.empty += 1; continue; }
       const status = displayStatus(session, now);
@@ -184,6 +201,20 @@ export async function collectOpenConversations(redis, { now = Date.now(), includ
       }
       rows.push(buildExportRow(phones[i], session, contact, { now }));
       stats.included += 1;
+    }
+  }
+  if (collectDump) {
+    // contatos sem sessão e chaves auxiliares (configurações, ordem do funil, respostas rápidas, feedback): também preservados
+    const restContacts = [...contactKeys].filter((k) => !dumpedContacts.has(k));
+    for (const [list, target] of [[restContacts, dump.contacts], [[...extraKeys], dump.extras]]) {
+      for (let offset = 0; offset < list.length; offset += batchSize) {
+        const chunk = list.slice(offset, offset + batchSize);
+        const values = await redis.mget(...chunk);
+        chunk.forEach((key, i) => {
+          if (values[i] == null) return;
+          try { target.push({ key, value: JSON.parse(values[i]) }); } catch { target.push({ key, raw: values[i] }); }
+        });
+      }
     }
   }
   return { rows: sortRows(rows), stats, dump };
@@ -211,8 +242,9 @@ export async function writeExport(outDir, { rows, stats, dump }, { fullDump = fa
   if (fullDump) {
     await put(`sessions-${stamp}.ndjson`, dump.sessions.map((s) => JSON.stringify(s)).join("\n") + "\n");
     await put(`contacts-${stamp}.ndjson`, dump.contacts.map((c) => JSON.stringify(c)).join("\n") + "\n");
+    await put(`extras-${stamp}.ndjson`, dump.extras.map((c) => JSON.stringify(c)).join("\n") + "\n");
   }
-  await put(`MANIFESTO-${stamp}.json`, JSON.stringify({ geradoEm: now.toISOString(), canal: channel, estatisticas: stats, contagens: { atendimentosAbertos: rows.length, sessoes: dump.sessions.length, contatos: dump.contacts.length, aguardandoNossaResposta: rows.filter((r) => r.aguardando_nossa_resposta).length }, arquivos: files }, null, 2));
+  await put(`MANIFESTO-${stamp}.json`, JSON.stringify({ geradoEm: now.toISOString(), canal: channel, estatisticas: stats, contagens: { atendimentosAbertos: rows.length, sessoes: dump.sessions.length, contatos: dump.contacts.length, extras: dump.extras.length, aguardandoNossaResposta: rows.filter((r) => r.aguardando_nossa_resposta).length }, arquivos: files }, null, 2));
   return { dir, files };
 }
 
@@ -242,6 +274,7 @@ export async function verifyExport(dir) {
   if (counts.json !== undefined && counts.json !== c.atendimentosAbertos) problems.push("JSON x manifesto: atendimentos divergem");
   if (counts.sessions !== undefined && counts.sessions !== c.sessoes) problems.push("sessions.ndjson x manifesto divergem");
   if (counts.contacts !== undefined && counts.contacts !== c.contatos) problems.push("contacts.ndjson x manifesto divergem");
+  if (counts.extras !== undefined && counts.extras !== c.extras) problems.push("extras.ndjson x manifesto divergem");
   if (counts.csv !== undefined && counts.json !== undefined && counts.csv !== counts.json) problems.push("CSV x JSON divergem (verifique quebras de linha em células)");
   return { ok: problems.length === 0, problems, counts, manifest: manifestName };
 }
