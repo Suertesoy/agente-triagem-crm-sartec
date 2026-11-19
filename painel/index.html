@@ -7304,6 +7304,8 @@ function switchTab(tab) {
     if (viewEl) viewEl.classList.toggle("active", t === tab);
   });
 
+  flushPipelineIfDirty();
+
   if (tab === "convs") {
     applyPillActiveState();
     updateConvsTabBadge();
@@ -7907,6 +7909,20 @@ function showSweepHealth(h) {
     : "Atenção: o assistente automático está parado há " + Math.max(1, Math.round(h.ageSeconds / 60)) + " min. Confira as novas conversas na aba Conversas.";
 }
 
+let _pipelineDirty = false; // há dados novos do Kanban ainda não desenhados
+
+function shouldDeferPipelineRender() {
+  const kanbanVisible = currentTab === "pf" || currentTab === "pj";
+  return !kanbanVisible || !!openModalPhone;
+}
+
+function flushPipelineIfDirty() {
+  if (!_pipelineDirty || window.__onboardingActive || shouldDeferPipelineRender()) return;
+  _pipelineDirty = false;
+  renderPipeline(allConvs);
+  if (window.innerWidth <= 768) { renderMobStageCards("pf",_mobActiveStage.pf||"novo"); renderMobStageCards("pj",_mobActiveStage.pj||"novo"); }
+}
+
 async function loadQueue() {
   const mySeq = ++_queueRequestSeq;
   if (_activeQueueAbort) _activeQueueAbort.abort();
@@ -7928,8 +7944,20 @@ async function loadQueue() {
     // esteja populado quando processCardNewMsg inicializar o badge dos cards novos
     detectNewCards(allConvs);
     if (!window.__onboardingActive) {
-      renderPipeline(allConvs);
-      if (window.innerWidth <= 768) { renderMobStageCards("pf",_mobActiveStage.pf||"novo"); renderMobStageCards("pj",_mobActiveStage.pj||"novo"); }
+      if (shouldDeferPipelineRender()) {
+        // Kanban fora de vista (aba Conversas/Métricas) ou chat aberto sobre ele:
+        // reconstruir todos os cards a cada 6s bloqueava a main thread e atrasava
+        // a digitação. Os dados (allConvs, cabeçalho, título) seguem atualizados e
+        // os alertas de mensagem nova continuam disparando; só o DOM do Kanban
+        // espera — flushPipelineIfDirty() o atualiza ao voltar para ele.
+        _pipelineDirty = true;
+        for (const c of allConvs) if (c.status !== "resolvido") processCardNewMsg(c.phone, c);
+        flushCardNewArrivals(allConvs);
+      } else {
+        _pipelineDirty = false;
+        renderPipeline(allConvs);
+        if (window.innerWidth <= 768) { renderMobStageCards("pf",_mobActiveStage.pf||"novo"); renderMobStageCards("pj",_mobActiveStage.pj||"novo"); }
+      }
     }
     updateHeader(allConvs);
     updateDocTitle(allConvs);
@@ -8176,8 +8204,13 @@ function buildResolvedFilterBar(tabId) {
 function renderPipeline(convs) {
   renderPipelineTab("pf", PF_COLS, convs.filter(c => (c.clientType||"pf") === "pf"));
   renderPipelineTab("pj", PJ_COLS, convs.filter(c => c.clientType === "pj"));
+  flushCardNewArrivals(convs);
+}
 
-  // Processa novas mensagens detectadas neste tick (animação, som, notificação)
+// Processa novas mensagens detectadas neste tick (animação, som, notificação).
+// Separado de renderPipeline para poder rodar também quando a reconstrução do
+// DOM do Kanban é adiada (ver loadQueue / shouldDeferPipelineRender).
+function flushCardNewArrivals(convs) {
   if (_cardNewJustArrived.size > 0 && knownPhones.size > 0) {
     playNotificationSound();
     _cardNewJustArrived.forEach(phone => {
@@ -15473,9 +15506,16 @@ document.addEventListener("DOMContentLoaded", function() {
 // ── Atualização cirúrgica de status de entrega (sem re-render de bolhas) ─────
 function updateInPlaceDeliveryStatuses(container, history) {
   if (!container || !history) return;
+  // Um único varrimento do DOM indexa as bolhas por id (antes: um querySelector
+  // por mensagem a cada poll = O(n²) em conversas longas). Mantém a primeira
+  // ocorrência, como o querySelector fazia.
+  const wrapsById = new Map();
+  container.querySelectorAll("[data-meta-msg-id]").forEach(el => {
+    if (!wrapsById.has(el.dataset.metaMsgId)) wrapsById.set(el.dataset.metaMsgId, el);
+  });
   for (const msg of history) {
     if (!msg.metaMessageId || msg.role === "user" || msg.sentByTemplate) continue;
-    const wrap = container.querySelector(`[data-meta-msg-id="${msg.metaMessageId}"]`);
+    const wrap = wrapsById.get(String(msg.metaMessageId));
     if (!wrap) continue;
     const si = formatDeliveryStatus(msg);
     let statusEl = wrap.querySelector(".msg-status");
