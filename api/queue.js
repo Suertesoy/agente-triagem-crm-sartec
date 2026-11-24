@@ -246,7 +246,7 @@ async function handler(req, res) {
       //  • triagem_incompleta: ativa, sem handoff, parada há > 5min (o cron persiste a marcação);
       //  • em_triagem: triagem em andamento já com pedido do cliente — visível no Kanban.
       let finalStatus = status;
-      if (status === "ativo" && !session.handoffDone) {
+      if (status === "ativo" && !session.handoffDone && !session.outOfScopeOnly) {
         const lastAct = session.lastActivityAt
           ? new Date(session.lastActivityAt).getTime()
           : null;

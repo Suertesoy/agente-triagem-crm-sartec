@@ -192,7 +192,7 @@ async function markStaleTriage(redis, now) {
     let s;
     try { s = JSON.parse(values[i]); } catch { continue; }
     if (!Array.isArray(s.history) || !s.history.length) continue;
-    if ((s.status || "ativo") !== "ativo" || s.handoffDone) continue;
+    if ((s.status || "ativo") !== "ativo" || s.handoffDone || s.outOfScopeOnly) continue;
     const last = s.lastActivityAt ? new Date(s.lastActivityAt).getTime() : null;
     if (!last || now - last <= TRIAGE_INACTIVE_MS) continue;
     if (!s.history.some((m) => m.role === "user")) continue;
@@ -202,7 +202,7 @@ async function markStaleTriage(redis, now) {
       await withSessionLock(redis, phone, async () => {
         const session = await loadSession(phone);
         // Reconfere por baixo do lock: pode ter havido handoff/atividade desde o MGET.
-        if ((session.status || "ativo") !== "ativo" || session.handoffDone) return;
+        if ((session.status || "ativo") !== "ativo" || session.handoffDone || session.outOfScopeOnly) return;
         const lastAct = session.lastActivityAt ? new Date(session.lastActivityAt).getTime() : null;
         if (!lastAct || Date.now() - lastAct <= TRIAGE_INACTIVE_MS) return;
         session.status = "triagem_incompleta";

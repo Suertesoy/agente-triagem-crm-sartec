@@ -26,6 +26,7 @@ import {
   documentWebhookBody,
 } from "./helpers/harness.js";
 import { detectTeamPromise, neutralErrorReply } from "../lib/agent/handoff.js";
+import { REPLY_TOPICS } from "../lib/agent/approved-replies.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const queueEntry = async (phone) => (await callQueue()).conversations.find((c) => c.phone === phone) || null;
@@ -99,7 +100,7 @@ describe("caso Mayara (sintético) — pedido de estoque com foto", () => {
   test("UM aviso, só depois do estado gravado; card aparece na hora; ID da Meta vinculado", async () => {
     const phone = "+5512970000001";
     anthropicSpy.setResponder(decide({
-      acao: "encaminhar", motivo: "estoque_preco", prioridade: "normal", mensagem: "Tem sim!",
+      acao: "encaminhar", motivo: "estoque_preco", prioridade: "normal",
       resumo: "Caneta de tecido laranja (com foto)", itens: ["caneta de tecido laranja"],
     }));
 
@@ -118,7 +119,7 @@ describe("caso Mayara (sintético) — pedido de estoque com foto", () => {
     try { sweep = await callBurstSweep(); } finally { w.restore(); }
 
     const sent = texts(sweep.calls);
-    assert.deepEqual(sent, ["Tem sim! Vou passar para a equipe confirmar disponibilidade e preço em instantes 🤝"]);
+    assert.deepEqual(sent, ["Trabalhamos com canetas no catálogo. Vou passar para a equipe conferir se temos esse item e te informar o valor."]);
     assert.equal(w.log.length, 1);
     assert.equal(w.log[0].state.handoffDone, true, "estado já estava gravado quando a mensagem saiu");
     assert.equal(w.log[0].state.status, "aguardando_humano");
@@ -173,8 +174,8 @@ describe("caso Eduarda (sintético) — retorno depois de resolvido, com reclama
       acao: "responder", mensagem: "Entendo!", resumo: "Pincéis não vieram; palitos diferentes do pedido", itens: ["pincéis", "palitos de churrasco"],
     }));
 
-    // 1ª mensagem: só "Bom dia" — antes o card sumia de "Resolvido" e não aparecia em lugar nenhum.
-    const r0 = await sendText(phone, "Bom dia", { msgId: "edu_0" });
+    // 1ª mensagem (não é saudação pura): antes o card sumia de "Resolvido" e não aparecia em lugar nenhum.
+    const r0 = await sendText(phone, "Bom dia, preciso de uma informação", { msgId: "edu_0" });
     assert.equal(r0.calls.length, 0);
     const triage = await queueEntry(phone);
     assert.ok(triage, "card continua no Kanban durante a nova triagem");
@@ -218,7 +219,7 @@ describe("caso Eduarda (sintético) — retorno depois de resolvido, com reclama
   test("retorno que parece demanda nova segue em triagem curta, visível e com o histórico preservado", async () => {
     const phone = "+5512970000003";
     await resolvedSession(phone);
-    anthropicSpy.setResponder(decide({ acao: "perguntar", mensagem: "Claro! Qual a cor da tinta que você procura?", resumo: "Tinta acrílica" }));
+    anthropicSpy.setResponder(decide({ acao: "perguntar", pergunta: "intencao", resumo: "Tinta acrílica" }));
     await sendText(phone, "Vocês têm tinta acrílica em bisnaga?", { msgId: "new_1" });
     const entry = await queueEntry(phone);
     assert.equal(entry.status, "em_triagem");
@@ -390,20 +391,21 @@ describe("falhas do modelo", () => {
     assert.equal((await queueEntry(phone)).handoffReason, "erro_tecnico");
   });
 
-  test("resposta vazia do modelo vira encaminhamento — nunca 'envia' string vazia", async () => {
+  test("decisão inválida (sem tópico) vira encaminhamento — nunca 'envia' string vazia nem texto do modelo", async () => {
     const phone = "+5512970000023";
     await startPf(phone, "pf6");
-    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "   ", resumo: "x" }));
+    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "texto livre do modelo", resumo: "x" }));
     await sendText(phone, "Preciso de canetas", { msgId: "e_1" });
     await sleep(70);
     const sw = await callBurstSweep();
     const sent = texts(sw.calls);
     assert.equal(sent.length, 1);
-    assert.ok(sent[0].trim().length > 10);
-    assert.equal((await queueEntry(phone)).handoffReason, "erro_tecnico");
+    assert.equal(sent[0], "Anotado! Já passei para a equipe 🤝");
+    assert.ok(!sent[0].includes("texto livre"), "texto livre do modelo nunca é enviado");
+    assert.equal((await queueEntry(phone)).handoffReason, "outro");
   });
 
-  test("caminho legado (texto livre): promessa 'Vou passar isso para a equipe' passa a ter estado e card", async () => {
+  test("caminho legado (texto livre): o texto do modelo é descartado e o fallback do código encaminha com estado e card", async () => {
     const phone = "+5512970000024";
     await startPf(phone, "pf7");
     anthropicSpy.setResponder(() => anthropicSpy.textResponse("Entendo. Vou passar isso para a equipe para resolvermos com você 🤝"));
@@ -412,7 +414,7 @@ describe("falhas do modelo", () => {
     const w = watchSends();
     let sw;
     try { sw = await callBurstSweep(); } finally { w.restore(); }
-    assert.deepEqual(texts(sw.calls), ["Entendo. Vou passar isso para a equipe para resolvermos com você 🤝"]);
+    assert.deepEqual(texts(sw.calls), ["Anotado! Já passei para a equipe 🤝"]);
     assert.equal(w.log[0].state.handoffDone, true);
     assert.equal((await queueEntry(phone)).status, "aguardando_humano");
   });
@@ -420,11 +422,11 @@ describe("falhas do modelo", () => {
   test("resposta que NÃO promete equipe continua sendo só resposta (sem handoff indevido)", async () => {
     const phone = "+5512970000025";
     await startPf(phone, "pf8");
-    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "Entregamos em SJC: grátis acima de R$100.", resumo: "dúvida de entrega" }));
+    anthropicSpy.setResponder(decide({ acao: "responder", topico: "entrega", resumo: "dúvida de entrega" }));
     await sendText(phone, "Como funciona a entrega?", { msgId: "r_1" });
     await sleep(70);
     const sw = await callBurstSweep();
-    assert.deepEqual(texts(sw.calls), ["Entregamos em SJC: grátis acima de R$100."]);
+    assert.deepEqual(texts(sw.calls), [REPLY_TOPICS.entrega]);
     const s = await getSession(phone);
     assert.equal(s.handoffDone, false);
     assert.equal((await queueEntry(phone)).status, "em_triagem");
@@ -453,7 +455,7 @@ describe("contexto enviado ao modelo", () => {
     assert.deepEqual(texts(r.calls), ["Claro! Já chamei a equipe 🤝"]);
   });
 
-  test("a chamada usa a ferramenta de decisão com tool_choice forçado e o prompt v7.7", async () => {
+  test("a chamada usa a ferramenta de decisão com tool_choice forçado e o prompt v7.8", async () => {
     const phone = "+5512970000031";
     await startPf(phone, "pf9");
     anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "ok", resumo: "x" }));
@@ -464,7 +466,7 @@ describe("contexto enviado ao modelo", () => {
     assert.equal(call.tool_choice.type, "tool");
     assert.equal(call.tool_choice.name, "registrar_decisao");
     assert.equal(call.tools[0].name, "registrar_decisao");
-    assert.match(call.system, /v7\.7/);
+    assert.match(call.system, /v7\.8/);
     assert.match(call.system, /DECISÃO ESTRUTURADA/);
     assert.doesNotMatch(call.system, /Precisa de mais alguma coisa\?"\s*$/m);
   });
@@ -474,14 +476,14 @@ describe("pedido feito ANTES de clicar PF/PJ (beco sem saída)", () => {
   test("o clique PF responde ao pedido anterior em vez de 'Me conte o que você precisa'", async () => {
     const phone = "+5512970000040";
     anthropicSpy.setResponder(decide({
-      acao: "encaminhar", motivo: "estoque_preco", mensagem: "Tem sim!", resumo: "Tinta acrílica em bisnaga",
+      acao: "encaminhar", motivo: "estoque_preco", resumo: "Tinta acrílica em bisnaga",
     }));
     const first = await sendText(phone, "Vocês têm tinta acrílica em bisnaga?", { msgId: "bn_1" });
     assert.equal(outboundMessages(first.calls)[0].type, "interactive", "1ª mensagem ambígua mostra os botões");
     assert.equal(anthropicSpy.callCount, 0);
 
     const click = await sendInteractiveButton(phone, { id: "client_type_pf", msgId: "bn_2" });
-    assert.deepEqual(texts(click.calls), ["Tem sim! Vou passar para a equipe confirmar disponibilidade e preço em instantes 🤝"]);
+    assert.deepEqual(texts(click.calls), ["Trabalhamos com tintas no catálogo. Vou passar para a equipe conferir se temos esse item e te informar o valor."]);
     assert.doesNotMatch(texts(click.calls)[0], /Me conte o que você precisa/);
     assert.equal((await queueEntry(phone)).status, "aguardando_humano");
   });
@@ -647,7 +649,7 @@ describe("humano antes do bot, e atendimento já encaminhado", () => {
   test("quando a atendente responde primeiro, o turno pendente do bot é descartado (sem 'dupla voz')", async () => {
     const phone = "+5512970000060";
     await startPf(phone, "pf15");
-    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "resposta do bot", resumo: "x" }));
+    anthropicSpy.setResponder(decide({ acao: "responder", topico: "endereco", resumo: "x" }));
     await sendText(phone, "Preciso de canetas", { msgId: "hv_1" });
     // atendente escreve pelo painel antes do fechamento do burst
     const send = await callSend({ to: phone, message: "Oi! Sou a Larissa, vou continuar seu atendimento", attendantId: "larissa", attendantName: "Larissa" });
