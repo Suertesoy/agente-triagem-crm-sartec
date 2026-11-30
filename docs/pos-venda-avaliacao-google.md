@@ -178,5 +178,5 @@ O app WhatsApp Business não garante mostrar mensagens enviadas pela API, então
 
 - **Nome do atendente:** é declarado (senha compartilhada). O ator auditável é o `sessionRef`.
 - **Feriados:** o agendamento não os considera; herda o comportamento do Gate 1.
-- **Webhook `user_preferences`:** não está assinado. Se o cliente voltar a aceitar marketing no próprio WhatsApp, a equipe precisa registrar a nova autorização.
+- **Evento `user_preferences` da Meta (limitação atual):** o app não está inscrito nesse evento e o CRM não tem código que o trate. Não há processamento sem validação: todo POST do webhook passa pela verificação de `X-Hub-Signature-256` sobre o corpo cru antes de qualquer leitura. Consequência: se o cliente bloquear ou voltar a aceitar mensagens de marketing direto no WhatsApp, o CRM não fica sabendo. A recusa só chega pelo erro `131050` num envio, e uma nova aceitação precisa ser registrada manualmente pela equipe. Integração com esse evento fica para uma etapa futura.
 - **Resoluções substituídas:** deixam registros `scheduled` antigos. Para métricas, considere só a resolução vigente de cada ciclo.
