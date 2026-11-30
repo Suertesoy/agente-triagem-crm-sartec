@@ -40,22 +40,22 @@ Um atendimento só é elegível quando, cumulativamente:
 - há **autorização registrada para pedidos de avaliação e mensagens de pós-venda** (seção 6);
 - a configuração está liberada (seção 9).
 
-O agendamento do Gate 1, no próximo dia útil às 10h de São Paulo, só define quando a oportunidade aparece como **pendente**. Antecipar manualmente é permitido.
+A oportunidade fica **pendente imediatamente após a resolução elegível** (regra de 30/11/2026): não há espera. O agendamento do Gate 1 (próximo dia útil às 10h de São Paulo, `scheduledAt` e o ZSET `sartec:feedback:due`) continua sendo gravado para outros tipos de feedback, mas não condiciona o pós-venda. Registros e marcadores antigos com `state/status = "scheduled"` e prazo futuro são lidos como pendentes, sem migration. Depois de resolver pelo chat, o painel relê a fila na hora; o polling normal cobre os demais atendentes.
 
 ## 4. Estados
 
 | Estado | Significado | Interface |
 |---|---|---|
 | `not_eligible` + `reason` | `cooldown` · `in_flight` · `pending_attempt` · `restriction` · `opt_out` · `marketing_revoked` | Aviso neutro no chat; nada no card |
-| `scheduled` | Aguardando o prazo | "Aguardando pós-venda" |
-| `pending` | Prazo atingido | ★ "Pós-venda pendente" e entra no filtro. Sem autorização registrada, `canSend=false` / `reason=consent_missing` |
+| `scheduled` | Legado: a visão não emite mais (ver seção 3) | — |
+| `pending` | Resolução elegível, sem pedido feito | ★ "Pós-venda pendente" e entra no filtro. Sem autorização registrada, `canSend=false` / `reason=consent_missing` |
 | `sending` | Reservado; envio em curso | "Enviando avaliação…" |
 | `requested` | **Aceito pela Meta**. Não significa entregue nem avaliado | ✓ "Avaliação solicitada" + status de entrega |
 | `failed` | Falha confirmada, classificada (seção 7) | ⚠ "Falha no envio da avaliação"; "Tentar novamente" só quando `actionable` |
 | `unknown` | Sem confirmação da Meta | ⚠ "Envio não confirmado". Bloqueado, sem botões |
 | `dismissed` | Dispensado por motivo operacional (lista fechada) | Aviso neutro |
 
-O servidor calcula `view.actionable`: o prazo foi atingido, **ou** houve falha com nova tentativa já permitida. O filtro "Pós-venda pendente (N)" e o botão de nova tentativa usam só esse campo; o painel não decide nada.
+O servidor calcula `view.actionable`: há resolução elegível sem pedido feito (com ou sem autorização registrada; sem ela o envio fica bloqueado e a ação disponível é registrar a autorização), **ou** houve falha com nova tentativa já permitida. O filtro "Pós-venda pendente (N)" e o botão de nova tentativa usam só esse campo; o painel não decide nada.
 
 ## 5. Bloqueio por contato, idempotência e concorrência
 

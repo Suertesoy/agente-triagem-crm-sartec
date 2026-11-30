@@ -258,19 +258,18 @@ describe("pós-venda — elegibilidade na resolução", () => {
     assert.equal(await rawClient.zcard(FEEDBACK_DUE_ZSET_KEY), 1);
   });
 
-  test("8. elegibilidade no horário agendado: aguardando antes, pendente depois", () => {
+  test("8. sem dependência de horário: pendente antes e depois do antigo prazo (próximo dia útil 10h)", () => {
     const config = getReviewConfig({ POST_SALE_REVIEW_UI: "true", POST_SALE_REVIEW_ENABLED: "true", GOOGLE_REVIEW_URL: REVIEW_URL });
     const session = {
       status: "resolvido", resolvedAt: "2026-11-27T18:00:00.000Z",
       postSaleFeedback: { resolutionId: "r1", createdAt: "2026-11-27T18:00:00.000Z", state: "scheduled", scheduledAt: "2026-11-30T13:00:00.000Z", contactPref: { consent: "granted" } },
     };
-    const before = derivePostSaleView(session, { now: new Date("2026-11-30T12:59:00Z"), config });
-    const afterDue = derivePostSaleView(session, { now: new Date("2026-11-30T13:00:00Z"), config });
-    assert.equal(before.state, REVIEW_STATES.SCHEDULED);
-    assert.equal(before.canSend, true, "antecipação manual");
-    assert.equal(before.actionable, false);
-    assert.equal(afterDue.state, REVIEW_STATES.PENDING);
-    assert.equal(afterDue.actionable, true);
+    for (const now of ["2026-11-27T18:00:01Z", "2026-11-30T12:59:00Z", "2026-11-30T13:00:00Z"]) {
+      const v = derivePostSaleView(session, { now: new Date(now), config });
+      assert.equal(v.state, REVIEW_STATES.PENDING, now);
+      assert.equal(v.actionable, true, now);
+      assert.equal(v.canSend, true, now);
+    }
   });
 });
 
@@ -351,7 +350,7 @@ describe("pós-venda — autorização de marketing e preferência do contato (R
     // O próprio cliente volta a aceitar: registro explícito, auditado.
     const back = await callPostSale({ action: "preference", phone, change: "review_opt_in", note: "Cliente pediu por mensagem em 30/11", confirmed: true, attendantName: "Ana" });
     assert.equal(back.status, 200);
-    assert.equal((await queueEntry(phone)).postSale.state, "scheduled");
+    assert.equal((await queueEntry(phone)).postSale.state, "pending");
     assert.deepEqual((await pref(phone)).history.map((h) => h.change), ["consent_granted", "review_opt_out", "review_opt_in"]);
   });
 });
@@ -359,10 +358,10 @@ describe("pós-venda — autorização de marketing e preferência do contato (R
 // ── Envio manual ───────────────────────────────────────────────────────────
 
 describe("pós-venda — envio manual", () => {
-  test("9. antecipação manual: envio permitido antes do horário agendado", async () => {
+  test("9. envio manual permitido logo após a resolução (sem aguardar prazo)", async () => {
     const phone = "5512970000009";
     await resolveAttended(phone);
-    assert.equal((await queueEntry(phone)).postSale.state, "scheduled");
+    assert.equal((await queueEntry(phone)).postSale.state, "pending");
     const { result } = await withMeta(acceptMeta(), () => sendReview(phone));
     assert.equal(result.status, 200);
     assert.equal(result.body.state, "requested");
@@ -829,14 +828,14 @@ describe("pós-venda — indicadores, filtro e consistência do espelho", () => 
     await resolveAttended(pf1); await makeDue(pf1);
     await resolveAttended(pf2); await makeDue(pf2);
     await resolveAttended(pj1, { type: "pj", demandType: "cotacao_pj" }); await makeDue(pj1);
-    await resolveAttended(pf3);
+    await resolveAttended(pf3); // recém-resolvido, sem ajuste de prazo
     const count = (convs, type) => convs.filter((c) => (c.clientType || "pf") === type && c.postSale?.actionable).length;
     let q = await callQueue();
-    assert.deepEqual([count(q.conversations, "pf"), count(q.conversations, "pj")], [2, 1]);
-    assert.equal(q.conversations.find((c) => c.phone === pf3).postSale.state, "scheduled");
+    assert.deepEqual([count(q.conversations, "pf"), count(q.conversations, "pj")], [3, 1]);
+    assert.equal(q.conversations.find((c) => c.phone === pf3).postSale.state, "pending");
     await withMeta(acceptMeta("wamid_k"), () => sendReview(pf1));
     q = await callQueue();
-    assert.equal(count(q.conversations, "pf"), 1);
+    assert.equal(count(q.conversations, "pf"), 2);
     assert.equal(q.conversations.find((c) => c.phone === pf1).postSale.state, "requested");
   });
 
@@ -848,8 +847,8 @@ describe("pós-venda — indicadores, filtro e consistência do espelho", () => 
     const headersB = await newAuthHeaders();
     const { default: conversationHandler } = await import("../api/conversation.js");
     const view = async (headers) => (await invoke(conversationHandler, { method: "GET", headers, query: { phone } }))._body.postSale;
-    assert.equal((await view(headersA)).state, "scheduled");
-    assert.equal((await view(headersB)).state, "scheduled");
+    assert.equal((await view(headersA)).state, "pending");
+    assert.equal((await view(headersB)).state, "pending");
     await withMeta(acceptMeta("wamid_two"), () => sendReview(phone, "Ana"));
     assert.equal((await view(headersA)).state, "requested");
     assert.equal((await view(headersB)).state, "requested");
@@ -880,7 +879,7 @@ describe("pós-venda — indicadores, filtro e consistência do espelho", () => 
     await resolveAttended(phone);
     // Preferência gravada direto no Redis (ex.: por outro processo), espelho ainda antigo
     await rawClient.set(reviewPreferenceKey(phone), JSON.stringify({ phone, reviewOptOut: true }));
-    assert.equal((await queueEntry(phone)).postSale.state, "scheduled");
+    assert.equal((await queueEntry(phone)).postSale.state, "pending");
     const { result, metaCalls } = await withMeta(acceptMeta(), () => sendReview(phone));
     assert.equal(result.body.code, "opt_out");
     assert.equal(metaCalls.length, 0);
@@ -934,6 +933,150 @@ describe("pós-venda — indicadores, filtro e consistência do espelho", () => 
     }
     assert.ok(!html.includes("Não foi enviada"));
     assert.ok(!html.includes("not_sent"));
+  });
+});
+
+// ── Disponibilidade imediata após a resolução (regra de 30/11/2026) ────────
+
+describe("pós-venda — disponível imediatamente após resolver", () => {
+  const conversationView = async (phone) => {
+    const { default: conversationHandler } = await import("../api/conversation.js");
+    return (await invoke(conversationHandler, { method: "GET", headers: await newAuthHeaders(), query: { phone } }))._body.postSale;
+  };
+
+  test("I1. atendimento elegível recém-resolvido fica pendente na hora: card, filtro, contador, conversa e envio", async () => {
+    const phone = "5512970000901";
+    await resolveAttended(phone); // resolução real; nenhum ajuste de prazo
+    const q = await callQueue();
+    const entry = q.conversations.find((c) => c.phone === phone);
+    assert.equal(entry.postSale.state, "pending");
+    assert.equal(entry.postSale.actionable, true, "entra no filtro e no contador");
+    assert.equal(q.conversations.filter((c) => c.postSale?.actionable).length, 1);
+    assert.equal((await conversationView(phone)).state, "pending", "seção visível na conversa");
+    const { result, metaCalls } = await withMeta(acceptMeta(), () => sendReview(phone));
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(metaCalls.length, 1);
+  });
+
+  test("I2. sem autorização: a oportunidade aparece (card, filtro, conversa, prévia) mas o envio fica bloqueado", async () => {
+    const phone = "5512970000902";
+    await resolveAttended(phone, { consent: false });
+    const v = (await queueEntry(phone)).postSale;
+    assert.deepEqual([v.state, v.actionable, v.canSend, v.reason], ["pending", true, false, "consent_missing"]);
+    assert.equal((await conversationView(phone)).reason, "consent_missing");
+    const preview = await callPostSale({ action: "preview", phone, resolutionId: await resolutionIdOf(phone) });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.body.contactPreference.consent, "none");
+    assert.ok(preview.body.consentSources.whatsapp_conversation, "registro de autorização disponível");
+    const { result, metaCalls } = await withMeta(acceptMeta(), () => sendReview(phone));
+    assert.equal(result.status, 409);
+    assert.equal(result.body.code, "consent_missing");
+    assert.equal(metaCalls.length, 0);
+    // Registrada a autorização dada pelo cliente, o envio é liberado sem nova resolução.
+    await grantConsent(phone);
+    assert.equal((await queueEntry(phone)).postSale.canSend, true);
+  });
+
+  test("I3. sem intervenção humana no ciclo continua inelegível (inclui cliente recorrente encaminhado pelo agente)", async () => {
+    const bot = "5512970000903";
+    await resolveAttended(bot, { human: false, consent: false });
+    assert.equal((await queueEntry(bot)).postSale, null);
+    assert.equal(await conversationView(bot), null);
+
+    // Reproduz o atendimento de teste de 30/11: humano só em ciclo ANTERIOR; no ciclo
+    // atual, cliente + resposta automática de encaminhamento (handoff), sem atendente.
+    const recurring = "5512970000904";
+    const cycleStart = ago(10 * 60e3);
+    await forceSetSession(recurring, (s) => Object.assign(s, {
+      clientName: "Cliente Sintético", clientType: "pj", demandType: "cotacao_pj", pipelineStatus: "confirmado",
+      status: "aguardando_humano", handoffDone: true, handoffAt: cycleStart, cycleStartedAt: cycleStart, currentCycleStartedAt: cycleStart,
+      history: [
+        { role: "assistant", content: "Atendimento antigo", sentByHuman: true, attendantName: "Ana", createdAt: ago(7 * DAY) },
+        { role: "user", content: "Bom dia!", createdAt: cycleStart },
+        { role: "assistant", content: "Encaminhei para a equipe PJ.", createdAt: cycleStart },
+        { role: "user", content: "Preciso de um orçamento", createdAt: ago(9 * 60e3) },
+      ],
+    }));
+    await callResolve(recurring);
+    const s = await getSession(recurring);
+    assert.equal(s.status, "resolvido");
+    assert.equal(s.postSaleFeedback ?? null, null, "sem marcador: humano de ciclo anterior não conta");
+    assert.equal((await queueEntry(recurring)).postSale, null);
+  });
+
+  test("I4. registros agendados antes da mudança aparecem pendentes; agendamento do Gate 1 é preservado", async () => {
+    const phone = "5512970000905";
+    await resolveAttended(phone);
+    const id = await resolutionIdOf(phone);
+    const rec = await record(id);
+    assert.equal(rec.status, "scheduled", "registro do Gate 1 inalterado");
+    assert.ok(new Date(rec.scheduledAt) > new Date(), "prazo futuro continua gravado");
+    assert.ok(await rawClient.zscore(FEEDBACK_DUE_ZSET_KEY, id), "ZSET de agendamento preservado");
+    assert.equal((await getSession(phone)).postSaleFeedback.state, "scheduled", "marcador da sessão inalterado");
+    // Marcador antigo com prazo bem no futuro: a visão já trata como pendente.
+    await forceSetSession(phone, (s) => { s.postSaleFeedback.scheduledAt = new Date(Date.now() + 5 * DAY).toISOString(); });
+    const v = (await queueEntry(phone)).postSale;
+    assert.deepEqual([v.state, v.actionable], ["pending", true]);
+    assert.equal(await rawClient.zcard(FEEDBACK_DUE_ZSET_KEY), 1, "sem duplicar agendamento");
+  });
+
+  test("I5. disponibilidade imediata não fura os bloqueios: intervalo de 90 dias, recusa e envio em aberto", async () => {
+    const cooldown = "5512970000906";
+    await resolveAttended(cooldown);
+    await withMeta(acceptMeta("wamid_i5"), () => sendReview(cooldown));
+    await reopenAndResolve(cooldown);
+    const c = (await queueEntry(cooldown)).postSale;
+    assert.deepEqual([c.state, c.reason, c.actionable], ["not_eligible", "cooldown", false]);
+    const again = await withMeta(acceptMeta(), () => sendReview(cooldown));
+    assert.equal(again.metaCalls.length, 0);
+
+    const optOut = "5512970000907";
+    await resolveAttended(optOut);
+    await callPostSale({ action: "dismiss", phone: optOut, resolutionId: await resolutionIdOf(optOut), reason: "opt_out", attendantName: "Ana" });
+    await reopenAndResolve(optOut);
+    assert.equal((await queueEntry(optOut)).postSale.reason, "opt_out");
+
+    const unknown = "5512970000908";
+    await resolveAttended(unknown);
+    await withMeta(async () => { throw Object.assign(new Error("timeout"), { name: "AbortError" }); }, () => sendReview(unknown));
+    await reopenAndResolve(unknown);
+    const u = (await queueEntry(unknown)).postSale;
+    assert.equal(u.actionable, false);
+    assert.equal(u.reason, "pending_attempt", "resultado indeterminado segue bloqueando o contato");
+  });
+
+  test("I6. painel (desktop e mobile): resolver relê a fila na hora, sem indicador 'Aguardando' e com o mesmo filtro nos dois layouts", () => {
+    const html = readFileSync(path.join(REPO, "painel", "index.html"), "utf8");
+    const resolveFn = html.match(/function resolveConversation\(prefix\) \{[\s\S]*?\r?\n\}\r?\n/)[0];
+    const okBranch = resolveFn.slice(resolveFn.indexOf("if (res.ok)"), resolveFn.indexOf("} else {"));
+    assert.match(okBranch, /await loadQueue\(\)/, "resolver pelo chat atualiza card, filtro e contador sem recarregar a página");
+    for (const fn of ["quickResolveCard"]) {
+      for (const m of html.matchAll(new RegExp(`function ${fn}\\(phone\\) \\{[\\s\\S]*?\\r?\\n\\}\\r?\\n`, "g"))) assert.match(m[0], /await loadQueue\(\)/, fn);
+    }
+    assert.ok(!/Aguardando pós-venda|Envio antecipado|ps-scheduled|"scheduled"/.test(html), "sem dependência de prazo no painel");
+    // Desktop (renderPipelineTab) e mobile (renderMobStageCards) usam o mesmo filtro e contador do servidor.
+    const desktop = html.match(/function renderPipelineTab\([\s\S]*?\r?\n\}\r?\n/)[0];
+    const mobile = html.match(/function renderMobStageCards\([\s\S]*?\r?\n\}\r?\n/)[0];
+    for (const [label, src] of [["desktop", desktop], ["mobile", mobile]]) {
+      assert.match(src, /psApplyFilter\(/, `${label}: filtro`);
+      assert.match(src, /buildPostSaleFilterChip\(/, `${label}: contador`);
+    }
+    // O polling normal continua relendo a fila (atualização sem recarregar).
+    assert.match(html, /countdownVal <= 0\) \{[\s\S]{0,200}loadQueue\(\)/);
+    // Indicador e filtro para pendente sem autorização (decisão do servidor).
+    const grab = (re) => html.match(re)[0];
+    const env = new Function(`let _postSaleConfig = { uiVisible: true }; let _psFilter = true;
+      ${grab(/const esc = \(s\) =>[\s\S]*?;\r?\n/)}
+      ${grab(/const PS_ICONS = \{[\s\S]*?\n\};/)}
+      ${grab(/const PS_DELIVERY_LABELS = \{[\s\S]*?\n\};/)}
+      ${grab(/function psIsActionable\([\s\S]*?\n\}\r?\n/)}
+      ${grab(/function psApplyFilter\([\s\S]*?\n\}\r?\n/)}
+      ${grab(/function psFmtDate\([\s\S]*?\n\}\r?\n/)}
+      ${grab(/function psCardIndicatorHTML\([\s\S]*?\n\}\r?\n/)}
+      return { psApplyFilter, psCardIndicatorHTML };`)();
+    const card = { phone: "x", postSale: { state: "pending", actionable: true, canSend: false, reason: "consent_missing" } };
+    assert.match(env.psCardIndicatorHTML(card), /Pós-venda pendente/);
+    assert.equal(env.psApplyFilter([card]).length, 1);
   });
 });
 

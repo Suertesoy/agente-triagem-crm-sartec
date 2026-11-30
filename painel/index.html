@@ -1191,7 +1191,7 @@
     .ps-ind.ps-pending   { color:#b45309; }
     .ps-ind.ps-requested { color:#047857; }
     .ps-ind.ps-failed, .ps-ind.ps-unknown { color:var(--brand-red-dark); }
-    .ps-ind.ps-scheduled, .ps-ind.ps-sending { color:var(--text-secondary); font-weight:600; }
+    .ps-ind.ps-sending { color:var(--text-secondary); font-weight:600; }
     .postsale-filter-row { padding:0 8px 6px; }
     .postsale-filter-chip { display:inline-flex; align-items:center; gap:5px; font-size:.68rem; font-weight:700; padding:3px 9px; border-radius:999px; border:1px solid #f3d9a4; background:#fffbeb; color:#92400e; cursor:pointer; transition:background .15s, border-color .15s; font-family:inherit; }
     .postsale-filter-chip svg { width:12px; height:12px; }
@@ -8348,8 +8348,6 @@ function psCardIndicatorHTML(c) {
       return `<span class="ps-ind ps-unknown" title="Sem confirmação da Meta — bloqueado, não reenviar">${PS_ICONS.alert}Envio não confirmado</span>`;
     case "sending":
       return `<span class="ps-ind ps-sending">${PS_ICONS.clock}Enviando avaliação…</span>`;
-    case "scheduled":
-      return `<span class="ps-ind ps-scheduled" title="Entra nos pendentes em ${esc(psFmtDate(v.scheduledAt, true))}">${PS_ICONS.clock}Aguardando pós-venda</span>`;
     default:
       return ""; // não elegível / dispensado: sem elemento novo
   }
@@ -8391,10 +8389,9 @@ function renderPostSaleBar(prefix, data) {
 
     switch (v.state) {
       case "pending":
-      case "scheduled":
         cls = "ps-bar-pending";
         html = icon("star") + `<div class="ps-bar-text">${title}Este atendimento está disponível para uma solicitação de avaliação no Google.` +
-          (v.state === "scheduled" && v.scheduledAt ? ` Entra nos pendentes em ${esc(psFmtDate(v.scheduledAt, true))}.` : "") +
+          (v.reason === "consent_missing" ? " Registre a autorização do cliente antes de enviar." : "") +
           `</div><div class="ps-bar-actions">${dismissLink}${requestBtn("Solicitar avaliação")}</div>`;
         break;
       case "failed": {
@@ -8542,7 +8539,6 @@ async function openPostSaleModal(prefix) {
       <div class="ps-preview-url">O botão abre: ${p.buttonUrl ? esc(p.buttonUrl) : "<em>link não configurado</em>"}</div>
     </div>
     <p class="ps-modal-note">O envio <strong>não reabre o atendimento</strong> nem move o card no Kanban. A confirmação da Meta indica que a mensagem foi aceita — não que o cliente avaliou.</p>
-    ${view.state === "scheduled" && view.scheduledAt ? `<p class="ps-modal-note">Envio antecipado: o horário previsto era ${esc(psFmtDate(view.scheduledAt, true))}.</p>` : ""}
     ${blockedMsg ? `<div class="ps-modal-warn">${esc(blockedMsg)}</div>` : ""}
     ${contactMsg ? `<div class="ps-modal-warn">${esc(contactMsg)}</div>` : ""}
     ${consentHtml}
@@ -13306,6 +13302,9 @@ function resolveConversation(prefix) {
         if (conv) { conv.status = "resolvido"; conv.resolvedAt = new Date().toISOString(); }
         renderPipeline(allConvs);
         updateHeader(allConvs);
+        // Relê a fila já: o pós-venda (indicador, filtro e contador) é calculado
+        // pelo servidor na resolução e precisa aparecer sem esperar o polling.
+        await loadQueue();
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(getHumanErrorMsg("resolve_conversation", err), "t-err");
