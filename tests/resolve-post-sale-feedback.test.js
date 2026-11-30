@@ -21,16 +21,30 @@ import { FEEDBACK_DUE_ZSET_KEY, FEEDBACK_KEY_PREFIX } from "../api/_lib/feedback
 
 beforeEach(() => FakeRedis._reset());
 
+// Regra aprovada do pós-venda (substitui "venda concluída" do Gate 1): a
+// resolução só gera feedback quando houve atendimento humano NO CICLO
+// (handoff + mensagem de atendente). As vendas concluídas destes cenários
+// (finalizado/entregue) são semeadas com esse atendimento; os estágios
+// intermediários seguem sem atendimento humano e, portanto, sem feedback.
+// Ver também tests/post-sale-review.test.js ("venda concluída sem mensagem humana").
 async function seedSession(phone, overrides = {}) {
-  await forceSetSession(phone, (s) => Object.assign(s, {
-    history: [{ role: "user", content: "oi", createdAt: new Date().toISOString() }],
-    clientName: "Cliente Teste",
-    clientType: "pf",
-    demandType: "lista",
-    pipelineStatus: "novo",
-    status: "aguardando_humano",
-    ...overrides,
-  }));
+  const attended = ["finalizado", "entregue"].includes(overrides.pipelineStatus);
+  const now = Date.now();
+  await forceSetSession(phone, (s) => {
+    Object.assign(s, {
+      history: [{ role: "user", content: "oi", createdAt: new Date(now - 60_000).toISOString() }],
+      clientName: "Cliente Teste",
+      clientType: "pf",
+      demandType: "lista",
+      pipelineStatus: "novo",
+      status: "aguardando_humano",
+      ...overrides,
+    });
+    if (attended) {
+      s.handoffDone = true;
+      s.history = [...(s.history || []), { role: "assistant", content: "Pedido separado!", sentByHuman: true, createdAt: new Date(now - 30_000).toISOString() }];
+    }
+  });
 }
 
 async function feedbackDueMembers() {

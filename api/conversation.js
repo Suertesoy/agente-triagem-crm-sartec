@@ -6,6 +6,7 @@
 import Redis from "ioredis";
 import { getMediaUrl } from "./_lib/media-storage.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 
 let redisClient = null;
 
@@ -174,6 +175,11 @@ async function handler(req, res) {
       if (m.templateLabel)  item.templateLabel  = m.templateLabel;
       if (m.templateText)   item.templateText   = m.templateText;
       if (m.sentByTemplate) item.sentByTemplate = m.sentByTemplate;
+      if (m.postSaleReview) {
+        item.postSaleReview = true;
+        if (m.templateButtonText) item.templateButtonText = m.templateButtonText;
+        if (m.templateButtonUrl)  item.templateButtonUrl  = m.templateButtonUrl;
+      }
 
       // Estado 0 — mídia deletada manualmente pelo painel: não tentar presign
       if (m.mediaDeleted) {
@@ -218,6 +224,8 @@ async function handler(req, res) {
     }));
 
     const windowInfo = computeWindowInfo(session);
+    const reviewConfig = getReviewConfig();
+    const isArchiveKey = !!(key && key.includes(":archive:"));
 
     return res.status(200).json({
       phone:          resolvedPhone,
@@ -247,6 +255,10 @@ async function handler(req, res) {
       lastTemplateDeliveryStatus: session.lastTemplateDeliveryStatus || null,
       lastTemplateStatusAt:       session.lastTemplateStatusAt       || null,
       lastTemplateError:          session.lastTemplateError          || null,
+      // Pós-venda manual (avaliação no Google) — estado derivado, só leitura
+      resolvedAt:     session.resolvedAt     || null,
+      postSale:       (isArchiveKey || !reviewConfig.uiVisible) ? null : derivePostSaleView(session, { config: reviewConfig }),
+      postSaleConfig: { uiVisible: reviewConfig.uiVisible, sendEnabled: !configBlockReason(reviewConfig) },
       history,
     });
   } catch (err) {

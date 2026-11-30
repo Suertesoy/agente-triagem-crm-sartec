@@ -22,7 +22,7 @@ import {
 } from "../lib/agent/conversation-state.js";
 import {
   applyHandoffState, buildHandoffAck, classifyClientSignals, classifyReturnMessage, deterministicHandoffTrigger,
-  detectTeamPromise, isSubstantiveText, neutralErrorReply,
+  detectTeamPromise, isReviewComplaint, isSubstantiveText, neutralErrorReply,
 } from "../lib/agent/handoff.js";
 import { DECISION_TOOL, DECISION_TOOL_NAME, extractDecision, extractText, resolvePublicReply } from "../lib/agent/decision.js";
 import { RETURNING_GREETING_REPLY } from "../lib/agent/approved-replies.js";
@@ -31,6 +31,8 @@ import {
   ACTORS, discardPendingEvents, ensureCycle, flushEvents, logEventNow, phoneRef, recordEvent,
 } from "../lib/agent/events.js";
 import { persistSession, persistContact } from "../lib/crm-shadow-write/persist-session.js";
+import { getReviewConfig, hasRecentReviewRequest } from "../lib/post-sale/review-request.js";
+import { applyReviewDeliveryStatus } from "../lib/post-sale/review-service.js";
 
 // ============================================================
 // REDIS
@@ -1401,7 +1403,11 @@ const CONTINUE_NORMAL_FLOW = Symbol("continue-normal-flow");
 
 async function handleResolvedReturn(phone, session, { text = "", hasMedia = false, meta = {}, now, mode, userContent }) {
   const explicitHuman = detectExplicitHumanRequest(text);
-  const kind = classifyReturnMessage(text, { hasMedia, explicitHuman });
+  // Resposta a uma solicitação de avaliação recente: confirmação fica como
+  // agradecimento (resolvido); insatisfação vai ao humano. Sem chamada à IA.
+  const reviewContext = hasRecentReviewRequest(session, now);
+  const kind = classifyReturnMessage(text, { hasMedia, explicitHuman, reviewContext });
+  const reviewComplaint = reviewContext && isReviewComplaint(text);
 
   if (kind === "ack") {
     addMessage(session, "user", userContent, meta);
@@ -1424,7 +1430,8 @@ async function handleResolvedReturn(phone, session, { text = "", hasMedia = fals
   if (kind === "human") {
     resetToNewCycle(session, now, { visible: false });
     addMessage(session, "user", userContent, meta);
-    const trigger = deterministicHandoffTrigger(text, { explicitHuman });
+    const trigger = deterministicHandoffTrigger(text, { explicitHuman })
+      || (reviewComplaint ? { reason: "reclamacao", priority: "normal" } : null);
     const reason = trigger?.reason || "retorno";
     console.log(`[Agente] 🆕 Retorno pós-resolução (${reason}) — encaminhando ao humano +${phone}`);
     return commitHandoff(phone, session, {
@@ -2700,6 +2707,9 @@ function applyTemplateSessionStatusByMsgId(session, msgId, status, statusAt, err
 function applyTemplateSessionStatus(session, msg, status, statusAt, errors) {
   // Só aplica se a mensagem for um template
   if (!msg.messageType && !msg.sentByTemplate) return;
+  // Solicitação de avaliação (pós-venda) tem estado próprio no registro de
+  // feedback — não sobrescreve o status do último template comercial.
+  if (msg.postSaleReview) return;
 
   const normErr = normalizeMetaStatusError(errors);
   session.lastTemplateDeliveryStatus = status;
@@ -2932,6 +2942,26 @@ async function handleDeliveryStatus(s) {
   }
 }
 
+// Pós-venda: correlaciona o status com a última solicitação de avaliação do
+// contato (pelo msgId) e atualiza o registro de feedback com ranking —
+// duplicados e fora de ordem não rebaixam estados mais avançados. Nunca
+// derruba o processamento do webhook.
+async function handlePostSaleDeliveryStatus(s) {
+  const { id: msgId, status, recipient_id: phone, timestamp, errors } = s || {};
+  if (!msgId || !status || !phone) return;
+  try {
+    const statusAt = timestamp
+      ? new Date(parseInt(timestamp, 10) * 1000).toISOString()
+      : new Date().toISOString();
+    const applied = await applyReviewDeliveryStatus(getRedis(), {
+      phone, msgId, status, statusAt, errors, config: getReviewConfig(),
+    });
+    if (applied) console.log(`[post-sale] 📬 entrega ${status} msgId=${msgId}`);
+  } catch (err) {
+    console.warn(`[post-sale] ⚠️ status de entrega não aplicado (${msgId}): ${err.message}`);
+  }
+}
+
 function handleVerification(req, res) {
   const {
     "hub.mode":         mode,
@@ -2961,6 +2991,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
         for (const s of value?.statuses ?? []) {
           await handleDeliveryStatus(s);
+          await handlePostSaleDeliveryStatus(s);
         }
 
         if (!value?.messages?.length) continue;

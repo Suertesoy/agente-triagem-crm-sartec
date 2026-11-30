@@ -8,13 +8,14 @@ import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import {
   resolveClientTypeForFeedback,
-  isEligibleForFeedback,
   ensureFeedbackForResolution,
   addPendingPostSaleFeedback,
 } from "./_lib/feedback-service.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
 import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
+import { getReviewConfig, isLegitimateInteraction } from "../lib/post-sale/review-request.js";
+import { annotateContactState } from "../lib/post-sale/review-service.js";
 
 let redisClient = null;
 
@@ -87,9 +88,13 @@ async function handler(req, res) {
         // resolutionId novo agora — nunca reaproveita um marcador antigo
         // (ex.: de uma compra anterior do mesmo telefone já materializada).
         const clientType     = resolveClientTypeForFeedback(session);
-        const pipelineStatus = session.pipelineStatus || "novo";
 
-        if (isEligibleForFeedback({ clientType, pipelineStatus })) {
+        // Pós-venda (regra aprovada): interação legítima = encaminhamento ao
+        // humano + ao menos uma mensagem de atendente NESTE ciclo — compra,
+        // orçamento ou dúvida atendida. A etapa final do pipeline
+        // (finalizado/entregue) não basta: é só um movimento do card no painel.
+        // Nunca depende de sentimento/satisfação (sem review gating).
+        if (isLegitimateInteraction(session)) {
           // O marcador atual pode referenciar uma intenção de uma venda
           // anterior que ainda não foi recuperada — preserva-a numa lista de
           // pendências antigas antes de substituí-la. Nunca é descartada.
@@ -107,6 +112,11 @@ async function handler(req, res) {
             resolutionId,
             createdAt: session.resolvedAt,
           };
+          // Bloqueio do contato (intervalo, tentativa em aberto, restrição) e
+          // preferência (recusa/autorização) vêm de chaves próprias, que
+          // sobrevivem à sessão e a novas resoluções; espelhados aqui para o
+          // painel não consultar a cada polling. O envio sempre revalida.
+          await annotateContactState(redis, phone, session, getReviewConfig());
           // saleCompletedAt fica ancorado ao momento desta transição — nunca
           // recalculado em retries futuros, para o horário agendado não derivar.
           materializeContext = {
@@ -197,6 +207,7 @@ async function handler(req, res) {
 
           if (currentSucceeded && session.postSaleFeedback?.resolutionId === resolutionId) {
             session.postSaleFeedback = {
+              ...session.postSaleFeedback, // preserva bloqueio do contato / estado da solicitação
               state: "scheduled",
               resolutionId,
               feedbackId: resolutionId,

@@ -1181,6 +1181,85 @@
     }
     .badge-tag.tag-urgente { background: #fee2e2; color: #991b1b; }
     .badge-tag.tag-retorno { background: #e0f2fe; color: #075985; }
+
+    /* ── Pós-venda manual (avaliação no Google) ─────────────────────────────
+       Indicador discreto na MESMA linha do "Resolvido há…" (não aumenta a
+       altura do card), filtro na coluna Resolvidos, seção compacta no chat. */
+    .card-resolved-line { font-size:.61rem; color:var(--text-muted); text-align:center; padding-top:4px; display:flex; justify-content:center; align-items:center; gap:4px; flex-wrap:wrap; }
+    .ps-ind { display:inline-flex; align-items:center; gap:3px; font-weight:700; white-space:nowrap; }
+    .ps-ind svg { width:11px; height:11px; flex-shrink:0; }
+    .ps-ind.ps-pending   { color:#b45309; }
+    .ps-ind.ps-requested { color:#047857; }
+    .ps-ind.ps-failed, .ps-ind.ps-unknown { color:var(--brand-red-dark); }
+    .ps-ind.ps-scheduled, .ps-ind.ps-sending { color:var(--text-secondary); font-weight:600; }
+    .postsale-filter-row { padding:0 8px 6px; }
+    .postsale-filter-chip { display:inline-flex; align-items:center; gap:5px; font-size:.68rem; font-weight:700; padding:3px 9px; border-radius:999px; border:1px solid #f3d9a4; background:#fffbeb; color:#92400e; cursor:pointer; transition:background .15s, border-color .15s; font-family:inherit; }
+    .postsale-filter-chip svg { width:12px; height:12px; }
+    .postsale-filter-chip:hover { border-color:#d97706; }
+    .postsale-filter-chip.active { background:#b45309; border-color:#b45309; color:#fff; }
+    .postsale-filter-chip.is-empty { border-color:var(--border); background:transparent; color:var(--text-muted); }
+    .mob-postsale-filter { padding:4px 4px 8px; }
+
+    .postsale-bar { display:flex; align-items:center; gap:10px; padding:7px 12px; background:#fffbeb; border-bottom:1px solid #f3e2b8; font-size:.74rem; color:var(--text-secondary); line-height:1.35; }
+    .postsale-bar.hidden { display:none; }
+    .postsale-bar.ps-bar-requested { background:#ecfdf5; border-bottom-color:#c6ebd9; }
+    .postsale-bar.ps-bar-failed, .postsale-bar.ps-bar-unknown { background:#fef2f2; border-bottom-color:#f6caca; }
+    .postsale-bar.ps-bar-muted { background:var(--bg-sidebar); border-bottom-color:var(--border); }
+    .postsale-bar .ps-bar-icon { flex-shrink:0; display:flex; color:#b45309; }
+    .postsale-bar.ps-bar-requested .ps-bar-icon { color:#047857; }
+    .postsale-bar.ps-bar-failed .ps-bar-icon, .postsale-bar.ps-bar-unknown .ps-bar-icon { color:var(--brand-red-dark); }
+    .postsale-bar.ps-bar-muted .ps-bar-icon { color:var(--text-muted); }
+    .postsale-bar .ps-bar-icon svg { width:16px; height:16px; }
+    .postsale-bar .ps-bar-text { flex:1; min-width:0; }
+    .postsale-bar .ps-bar-title { font-weight:800; color:var(--text-primary); margin-right:4px; }
+    .postsale-bar .ps-bar-actions { display:flex; gap:6px; flex-shrink:0; align-items:center; }
+    .ps-btn { display:inline-flex; align-items:center; gap:5px; padding:6px 11px; border-radius:8px; border:none; background:var(--brand-navy); color:#fff; font-size:.74rem; font-weight:700; cursor:pointer; font-family:inherit; white-space:nowrap; transition:background .15s, opacity .15s; }
+    .ps-btn svg { width:13px; height:13px; }
+    .ps-btn:hover { background:var(--brand-navy-mid); }
+    .ps-btn:disabled { opacity:.55; cursor:not-allowed; }
+    .ps-btn.ps-btn-ghost { background:transparent; color:var(--text-secondary); border:1px solid var(--border); }
+    .ps-btn.ps-btn-ghost:hover { background:rgba(26,42,94,.06); }
+    .ps-link { background:none; border:none; padding:0; color:var(--text-secondary); font-size:.7rem; text-decoration:underline; cursor:pointer; font-family:inherit; }
+    @media (max-width: 768px) {
+      .postsale-bar { flex-wrap:wrap; padding:6px 10px; font-size:.72rem; gap:6px 8px; }
+      .postsale-bar .ps-bar-text { flex-basis:calc(100% - 26px); }
+      .postsale-bar .ps-bar-actions { margin-left:24px; }
+    }
+
+    /* Desktop (modal em grade): a seção ocupa uma linha própria, de largura
+       total, logo abaixo da barra de status. Oculta, a linha "auto" colapsa
+       e o layout fica idêntico ao anterior. */
+    @media (min-width: 900px) {
+      #chat-modal #modal-chat-body { grid-template-rows: auto auto auto auto 1fr auto; }
+      #chat-modal #modal-postsale { grid-column: 1 / -1; grid-row: 3; }
+      #chat-modal #modal-summary-block { grid-row: 4; }
+      #chat-modal #modal-dados-section { grid-row: 5 / 7; }
+      #chat-modal #modal-chat-body .messages { grid-row: 4 / 6; }
+      #chat-modal #modal-chat-body .composer { grid-row: 6; }
+    }
+
+    #postsale-modal { z-index: 600; }
+    .ps-modal-box { background:#fff; border-radius:14px; padding:20px; width:420px; max-width:calc(100vw - 32px); max-height:calc(100dvh - 32px); overflow-y:auto; box-shadow:0 16px 48px rgba(15,23,42,.18); align-self:center; margin:auto; }
+    .ps-modal-title { font-size:.95rem; font-weight:800; color:var(--text-primary); margin:0 0 4px; display:flex; align-items:center; gap:6px; }
+    .ps-modal-title svg { width:17px; height:17px; color:#b45309; }
+    .ps-modal-sub { font-size:.8rem; color:var(--text-secondary); margin:0 0 12px; }
+    .ps-preview { background:#e5ddd5; border-radius:10px; padding:12px; margin-bottom:12px; }
+    .ps-preview-bubble { background:#fff; border-radius:8px; padding:9px 11px 4px; font-size:.82rem; color:#111; line-height:1.45; white-space:pre-wrap; box-shadow:0 1px 1px rgba(0,0,0,.08); }
+    .ps-preview-btn { margin-top:8px; border-top:1px solid #eee; padding:8px 0 5px; text-align:center; color:#0a7cff; font-weight:600; font-size:.82rem; display:flex; align-items:center; justify-content:center; gap:5px; white-space:normal; }
+    .ps-preview-btn svg { width:13px; height:13px; }
+    .ps-preview-url { font-size:.68rem; color:var(--text-secondary); word-break:break-all; margin-top:6px; }
+    .ps-modal-note { font-size:.76rem; color:var(--text-secondary); line-height:1.5; margin:0 0 6px; }
+    .ps-modal-warn { font-size:.76rem; color:#92400e; background:#fffbeb; border:1px solid #f3e2b8; border-radius:8px; padding:7px 9px; margin:8px 0; line-height:1.45; }
+    .ps-modal-err { font-size:.76rem; color:var(--brand-red-dark); background:#fef2f2; border:1px solid #f6caca; border-radius:8px; padding:7px 9px; margin:8px 0; line-height:1.45; }
+    .ps-modal-meta { font-size:.66rem; color:var(--text-muted); margin-top:4px; }
+    .ps-modal-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; flex-wrap:wrap; }
+    .ps-modal-actions .ps-btn { padding:9px 14px; font-size:.82rem; }
+    .ps-dismiss-list { display:flex; flex-direction:column; gap:6px; margin:10px 0 4px; }
+    .ps-consent { margin:8px 0; font-size:.78rem; color:var(--text-secondary); }
+    .ps-consent summary { cursor:pointer; font-weight:700; color:var(--brand-navy); }
+    .ps-consent-note { width:100%; box-sizing:border-box; min-height:54px; margin:6px 0; border:1px solid var(--border); border-radius:8px; padding:7px 9px; font:inherit; font-size:.78rem; resize:vertical; }
+    .ps-consent-confirm { display:flex; gap:8px; align-items:flex-start; font-size:.78rem; color:var(--text-primary); }
+    .ps-dismiss-list label { display:flex; gap:8px; align-items:flex-start; font-size:.8rem; color:var(--text-primary); cursor:pointer; }
     #sweep-health-banner {
       position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
       z-index: 2147482000; max-width: min(92vw, 560px);
@@ -6165,6 +6244,7 @@
     <div id="modal-chat-body">
       <!-- Barra de janela de 24h -->
       <div class="window-status-bar ws-unknown" id="modal-window-bar"></div>
+      <div class="postsale-bar hidden" id="modal-postsale" aria-live="polite"></div>
       <div class="dupe-tab-warning hidden" id="modal-dupe-warning">
         ⚠️ Esta conversa está aberta em outra aba. Evite editar ao mesmo tempo para não perder informações.
       </div>
@@ -7937,6 +8017,7 @@ async function loadQueue() {
     if (mySeq !== _queueRequestSeq) return;
 
     allConvs = data.conversations || [];
+    if (data.postSaleConfig) _postSaleConfig = data.postSaleConfig;
     Object.assign(_colOrder, data.pipelineOrder || {});
     showSweepHealth(data.sweepHealth);
     reapplyPendingCardMoves();
@@ -8180,6 +8261,462 @@ function _rfClear(tabId) {
   _rfRerender(tabId, false);
 }
 
+// ╔══════════════════════════════════════════════════════════════╗
+// ║  PÓS-VENDA MANUAL — solicitação de avaliação no Google        ║
+// ╚══════════════════════════════════════════════════════════════╝
+// O backend decide elegibilidade e estado (c.postSale / data.postSale); aqui
+// só exibimos. Nenhum envio acontece sem o clique em "Enviar template".
+let _postSaleConfig = { uiVisible: false, sendEnabled: false, cooldownDays: 90 };
+let _psFilter = false;             // filtro "Pós-venda pendente" (compartilhado PF/PJ)
+const _psCtx = {};                 // { modal|convs: { phone, resolutionId, clientName, view } }
+let _psModalPrefix = null;
+let _psBusy = false;               // trava de duplo clique (o backend também protege)
+
+const PS_ICONS = {
+  star:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>',
+  alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>',
+  clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
+  link:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>',
+};
+
+const PS_DISMISS_LABELS = {
+  opt_out:       "Cliente pediu para não receber solicitações de avaliação",
+  wrong_contact: "Número incorreto ou não é cliente",
+  internal_test: "Conversa interna ou de teste",
+  duplicate:     "Atendimento duplicado",
+  other_channel: "Avaliação já solicitada por outro canal",
+};
+
+const PS_DELIVERY_LABELS = {
+  accepted:  "aceita pela Meta, aguardando entrega",
+  sent:      "enviada",
+  delivered: "entregue",
+  read:      "lida pelo cliente",
+  failed:    "não entregue",
+};
+
+// Quem decide se há ação disponível é o servidor (view.actionable).
+function psIsActionable(c) {
+  const v = c && c.postSale;
+  return !!v && v.actionable === true;
+}
+
+// Textos dos bloqueios por contato/preferência (motivos vindos do servidor).
+function psBlockText(reason, until) {
+  const d = until ? psFmtDate(until).split(",")[0] : "";
+  switch (reason) {
+    case "cooldown":          return `Este contato já recebeu uma solicitação de avaliação recentemente${d ? `; nova solicitação a partir de ${d}` : ""}.`;
+    case "in_flight":         return "Já existe um envio de avaliação em andamento para este contato.";
+    case "pending_attempt":   return `Há uma solicitação anterior a este contato sem confirmação da Meta. Ela é tratada como possivelmente enviada${d ? ` (novo pedido a partir de ${d})` : ""}.`;
+    case "restriction":       return `A Meta restringiu mensagens de marketing para este contato. Não reenviar${d ? ` (novo pedido a partir de ${d})` : ""}.`;
+    case "opt_out":           return "O cliente pediu para não receber solicitações de avaliação.";
+    case "marketing_revoked": return "O cliente não aceita pedidos de avaliação nem mensagens de pós-venda da Sartec.";
+    default:                  return "";
+  }
+}
+
+function psApplyFilter(cards) {
+  return (_psFilter && _postSaleConfig.uiVisible) ? cards.filter(psIsActionable) : cards;
+}
+
+function psFmtDate(iso, withWeekday) {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleString("pt-BR", Object.assign(
+      { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" },
+      withWeekday ? { weekday: "short" } : {}
+    ));
+  } catch { return ""; }
+}
+
+// Indicador do card — mesma linha do "Resolvido há…" (sem aumentar a altura).
+function psCardIndicatorHTML(c) {
+  if (!_postSaleConfig.uiVisible) return "";
+  const v = c.postSale;
+  if (!v) return "";
+  switch (v.state) {
+    case "pending":
+      return `<span class="ps-ind ps-pending" title="Disponível para solicitar avaliação no Google">${PS_ICONS.star}Pós-venda pendente</span>`;
+    case "requested": {
+      const d = PS_DELIVERY_LABELS[v.deliveryStatus] || "";
+      return `<span class="ps-ind ps-requested" title="Solicitação ${esc(d || "registrada")}${v.requestedAt ? " · " + esc(psFmtDate(v.requestedAt)) : ""}. Não confirma que o cliente avaliou.">${PS_ICONS.check}Avaliação solicitada</span>`;
+    }
+    case "failed":
+      return `<span class="ps-ind ps-failed" title="${esc(v.error || "Falha no envio")}${v.actionable ? " Nova tentativa disponível." : ""}">${PS_ICONS.alert}Falha no envio da avaliação</span>`;
+    case "unknown":
+      return `<span class="ps-ind ps-unknown" title="Sem confirmação da Meta — bloqueado, não reenviar">${PS_ICONS.alert}Envio não confirmado</span>`;
+    case "sending":
+      return `<span class="ps-ind ps-sending">${PS_ICONS.clock}Enviando avaliação…</span>`;
+    case "scheduled":
+      return `<span class="ps-ind ps-scheduled" title="Entra nos pendentes em ${esc(psFmtDate(v.scheduledAt, true))}">${PS_ICONS.clock}Aguardando pós-venda</span>`;
+    default:
+      return ""; // não elegível / dispensado: sem elemento novo
+  }
+}
+
+function buildPostSaleFilterChip(tabId, count, extraClass) {
+  const wrap = document.createElement("div");
+  wrap.className = extraClass || "postsale-filter-row";
+  wrap.innerHTML = `<button type="button" class="postsale-filter-chip${_psFilter ? " active" : ""}${!count && !_psFilter ? " is-empty" : ""}"
+    aria-pressed="${_psFilter ? "true" : "false"}"
+    title="${_psFilter ? "Mostrar todos os resolvidos" : "Mostrar só atendimentos com pós-venda disponível"}"
+    onclick="event.stopPropagation();_psToggleFilter('${tabId}')">${PS_ICONS.star}Pós-venda pendente (${count})</button>`;
+  return wrap;
+}
+
+function _psToggleFilter(tabId) {
+  _psFilter = !_psFilter;
+  _rfRerender(tabId, false);
+  if (window.innerWidth <= 768 && typeof renderMobStageCards === "function") {
+    renderMobStageCards("pf", _mobActiveStage.pf || "novo");
+    renderMobStageCards("pj", _mobActiveStage.pj || "novo");
+  }
+}
+
+// ── Seção "Pós-venda" no chat (modal do Kanban e aba Conversas) ──
+function renderPostSaleBar(prefix, data) {
+  const el = document.getElementById(`${prefix}-postsale`);
+  if (!el) return;
+  const cfg = data.postSaleConfig || {};
+  const v = data.postSale;
+  let html = "", cls = "";
+
+  if (cfg.uiVisible && v && data.status === "resolvido" && !data.isArchive) {
+    const icon = (k) => `<span class="ps-bar-icon">${PS_ICONS[k]}</span>`;
+    const title = `<span class="ps-bar-title">Pós-venda</span>`;
+    const requestBtn = (label) =>
+      `<button type="button" class="ps-btn" onclick="openPostSaleModal('${prefix}')">${PS_ICONS.star}${label}</button>`;
+    const dismissLink = `<button type="button" class="ps-link" onclick="openPostSaleDismiss('${prefix}')">Dispensar</button>`;
+
+    switch (v.state) {
+      case "pending":
+      case "scheduled":
+        cls = "ps-bar-pending";
+        html = icon("star") + `<div class="ps-bar-text">${title}Este atendimento está disponível para uma solicitação de avaliação no Google.` +
+          (v.state === "scheduled" && v.scheduledAt ? ` Entra nos pendentes em ${esc(psFmtDate(v.scheduledAt, true))}.` : "") +
+          `</div><div class="ps-bar-actions">${dismissLink}${requestBtn("Solicitar avaliação")}</div>`;
+        break;
+      case "failed": {
+        // Classificação do servidor: nova tentativa agora, mais tarde ou nunca.
+        cls = "ps-bar-failed";
+        const later = v.reason === "retry_later" && v.retryAt
+          ? ` Nova tentativa a partir de ${esc(psFmtDate(v.retryAt))}.` : "";
+        const never = v.reason === "no_retry" ? " Não é possível tentar novamente para este atendimento." : "";
+        html = icon("alert") + `<div class="ps-bar-text">${title}A solicitação de avaliação não foi enviada: ${esc(v.error || "erro desconhecido")}${later}${never}</div>` +
+          (v.actionable ? `<div class="ps-bar-actions">${dismissLink}${requestBtn("Tentar novamente")}</div>` : "");
+        break;
+      }
+      case "sending":
+        cls = "ps-bar-muted";
+        html = icon("clock") + `<div class="ps-bar-text">${title}Envio da solicitação de avaliação em processamento…</div>`;
+        break;
+      case "unknown":
+        cls = "ps-bar-unknown";
+        // Sem fonte confiável para provar que NÃO saiu: fica bloqueado. A
+        // confirmação de entrega da Meta, se chegar, atualiza sozinha.
+        html = icon("alert") + `<div class="ps-bar-text">${title}A Meta não confirmou este envio. Ele é tratado como possivelmente enviado e fica bloqueado — não reenviar nem pedir por outro canal. Se a Meta confirmar a entrega, o registro é atualizado automaticamente.</div>`;
+        break;
+      case "requested": {
+        cls = "ps-bar-requested";
+        const by = v.sentByName ? ` por ${esc(v.sentByName)}` : "";
+        const when = v.requestedAt ? ` em ${esc(psFmtDate(v.requestedAt))}` : "";
+        const d = PS_DELIVERY_LABELS[v.deliveryStatus];
+        html = icon("check") + `<div class="ps-bar-text" title="A solicitação enviada não confirma que o cliente avaliou.">${title}Avaliação solicitada${by}${when}${d ? ` · ${esc(d)}` : ""}.</div>`;
+        break;
+      }
+      case "dismissed":
+        cls = "ps-bar-muted";
+        html = icon("star") + `<div class="ps-bar-text">${title}Dispensado: ${esc(PS_DISMISS_LABELS[v.dismissReason] || "motivo operacional")}.</div>`;
+        break;
+      case "not_eligible": {
+        const txt = psBlockText(v.reason, v.blockedUntil);
+        if (txt) {
+          cls = "ps-bar-muted";
+          const prefLink = v.reason === "opt_out"
+            ? `<div class="ps-bar-actions"><button type="button" class="ps-link" onclick="openPostSalePreference('${prefix}','review_opt_in')">Cliente mudou de ideia</button></div>`
+            : v.reason === "marketing_revoked"
+            ? `<div class="ps-bar-actions"><button type="button" class="ps-link" onclick="openPostSalePreference('${prefix}','consent_granted')">Registrar nova autorização</button></div>`
+            : "";
+          html = icon(v.reason === "opt_out" || v.reason === "marketing_revoked" || v.reason === "restriction" ? "alert" : "clock") +
+            `<div class="ps-bar-text">${title}${esc(txt)}</div>${prefLink}`;
+        }
+        break;
+      }
+    }
+  }
+
+  _psCtx[prefix] = html ? { phone: data.phone, resolutionId: v.resolutionId, clientName: data.clientName, view: v } : null;
+  const sig = `${data.phone}|${cls}|${html}`;
+  if (el.dataset.psSig === sig) return; // assinatura no próprio elemento (a aba Conversas recria o DOM)
+  el.dataset.psSig = sig;
+  el.className = "postsale-bar" + (html ? " " + cls : " hidden");
+  el.innerHTML = html;
+}
+
+function psModalEl() { return document.getElementById("ps-modal-box"); }
+
+function closePostSaleModal() {
+  if (_psBusy) return; // não fecha no meio do envio
+  document.getElementById("postsale-modal")?.classList.add("hidden");
+  _psModalPrefix = null;
+}
+
+function psShowModal(html) {
+  psModalEl().innerHTML = html;
+  document.getElementById("postsale-modal").classList.remove("hidden");
+}
+
+async function psPost(body) {
+  const res = await fetch("/api/post-sale", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  return { ok: res.ok, status: res.status, data: data || {} };
+}
+
+function psRefreshAfter(prefix) {
+  if (prefix === "modal" && openModalPhone) {
+    delete _lastMsgCountByPhone[openModalPhone];
+    refreshModal();
+  } else if (prefix === "convs" && openConvsPhone) {
+    refreshConvsChat(openConvsPhone, openConvsRedisKey);
+  }
+  loadQueue();
+}
+
+// Prévia: somente leitura — não envia, não reserva, não muda o card.
+async function openPostSaleModal(prefix) {
+  const ctx = _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  _psModalPrefix = prefix;
+  psShowModal(`<h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}Solicitar avaliação no Google</h3><p class="ps-modal-sub">Carregando prévia…</p>`);
+  let r;
+  try {
+    r = await psPost({ action: "preview", phone: ctx.phone, resolutionId: ctx.resolutionId });
+  } catch {
+    r = { ok: false, data: { error: "Falha de conexão." } };
+  }
+  if (_psModalPrefix !== prefix) return;
+  if (!r.ok) {
+    psShowModal(`<h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}Solicitar avaliação no Google</h3>
+      <div class="ps-modal-err">${esc(r.data.error || "Não foi possível carregar a prévia.")}</div>
+      <div class="ps-modal-actions"><button type="button" class="ps-btn ps-btn-ghost" onclick="closePostSaleModal()">Fechar</button></div>`);
+    return;
+  }
+  const p = r.data.preview || {};
+  const view = r.data.view || {};
+  const block = r.data.contactBlock || {};
+  const sendBlocked = r.data.sendBlockedReason;
+  const blockedMsg = {
+    review_disabled: "Envio desativado nesta instalação. A prévia pode ser conferida, mas nada será enviado até a ativação autorizada.",
+    template_not_configured: "Template de avaliação não configurado.",
+    review_url_not_configured: "Link de avaliação do Google não configurado.",
+  }[sendBlocked];
+  const pref = r.data.contactPreference || {};
+  let contactMsg = "";
+  if (pref.reviewOptOut) contactMsg = psBlockText("opt_out");
+  else if (pref.consent === "revoked") contactMsg = psBlockText("marketing_revoked");
+  else if (block.reason) contactMsg = psBlockText(block.reason, block.until);
+  const consentMissing = !contactMsg && pref.consent !== "granted";
+  const viewBlocked = !view.canSend && !sendBlocked && !contactMsg && !consentMissing;
+  const disabled = !!sendBlocked || !!contactMsg || consentMissing || viewBlocked;
+  const sources = r.data.consentSources || {};
+  const consentHtml = consentMissing ? `
+    <div class="ps-modal-warn"><strong>Autorização não registrada.</strong> O pedido de avaliação só pode ser enviado a quem autorizou receber pedidos de avaliação e mensagens de pós-venda da Sartec Papelaria. Ter sido atendido não é autorização. Não é preciso aceite de campanhas promocionais.</div>
+    <details class="ps-consent"><summary>Registrar autorização dada pelo cliente</summary>
+      <div class="ps-dismiss-list">${Object.entries(sources).map(([k, l]) => `<label><input type="radio" name="ps-consent-source" value="${esc(k)}"> ${esc(l)}</label>`).join("")}</div>
+      <textarea id="ps-consent-note" class="ps-consent-note" maxlength="280" placeholder="Evidência (ex.: mensagem do cliente em 28/11 às 14h: &quot;pode mandar o link para eu avaliar&quot;)"></textarea>
+      <label class="ps-consent-confirm"><input type="checkbox" id="ps-consent-confirm"> Confirmo que o próprio cliente autorizou receber pedidos de avaliação e mensagens de pós-venda da Sartec Papelaria pelo WhatsApp.</label>
+      <div class="ps-modal-actions"><button type="button" class="ps-btn ps-btn-ghost" onclick="confirmPostSaleConsent()">Registrar autorização</button></div>
+    </details>` : (pref.consent === "granted" ? `<p class="ps-modal-meta">Autorização para avaliação e pós-venda registrada${pref.consentAt ? " em " + esc(psFmtDate(pref.consentAt)) : ""}.</p>` : "");
+
+  psShowModal(`
+    <h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}Solicitar avaliação no Google</h3>
+    <p class="ps-modal-sub">Cliente: <strong>${esc(p.clientName || ctx.clientName || "—")}</strong></p>
+    <div class="ps-preview">
+      <div class="ps-preview-bubble">${esc(p.text || "")}<div class="ps-preview-btn">${PS_ICONS.link}${esc(p.buttonText || "")}</div></div>
+      <div class="ps-preview-url">O botão abre: ${p.buttonUrl ? esc(p.buttonUrl) : "<em>link não configurado</em>"}</div>
+    </div>
+    <p class="ps-modal-note">O envio <strong>não reabre o atendimento</strong> nem move o card no Kanban. A confirmação da Meta indica que a mensagem foi aceita — não que o cliente avaliou.</p>
+    ${view.state === "scheduled" && view.scheduledAt ? `<p class="ps-modal-note">Envio antecipado: o horário previsto era ${esc(psFmtDate(view.scheduledAt, true))}.</p>` : ""}
+    ${blockedMsg ? `<div class="ps-modal-warn">${esc(blockedMsg)}</div>` : ""}
+    ${contactMsg ? `<div class="ps-modal-warn">${esc(contactMsg)}</div>` : ""}
+    ${consentHtml}
+    ${viewBlocked ? `<div class="ps-modal-warn">Este atendimento não está disponível para envio no momento${view.reason === "retry_later" && view.retryAt ? ` (nova tentativa a partir de ${esc(psFmtDate(view.retryAt))})` : ""}.</div>` : ""}
+    <div class="ps-modal-err" id="ps-modal-err" hidden></div>
+    <div class="ps-modal-meta">Template ${esc(p.templateName || "")} · ${esc(p.languageCode || "")}</div>
+    <div class="ps-modal-actions">
+      <button type="button" class="ps-btn ps-btn-ghost" id="ps-cancel-btn" onclick="closePostSaleModal()">Cancelar</button>
+      <button type="button" class="ps-btn" id="ps-send-btn" onclick="confirmPostSaleSend()" ${disabled ? "disabled" : ""}>Enviar template</button>
+    </div>`);
+}
+
+async function confirmPostSaleSend() {
+  const prefix = _psModalPrefix;
+  const ctx = prefix && _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  _psBusy = true;
+  const sendBtn = document.getElementById("ps-send-btn");
+  const cancelBtn = document.getElementById("ps-cancel-btn");
+  const errEl = document.getElementById("ps-modal-err");
+  if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = "Enviando…"; }
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (errEl) errEl.hidden = true;
+
+  let r;
+  try {
+    r = await psPost({
+      action: "send", phone: ctx.phone, resolutionId: ctx.resolutionId,
+      attendantName: getCurrentAttendant()?.name || null,
+    });
+  } catch {
+    r = { ok: false, status: 0, data: { state: "unknown", error: "Falha de conexão durante o envio. Não reenvie antes de conferir a conversa." } };
+  }
+  _psBusy = false;
+
+  if (r.ok && r.data.success) {
+    closePostSaleModal();
+    if (r.data.persisted === false) showToast("A Meta aceitou, mas o registro falhou — não reenvie.", "t-err");
+    else showToast("Avaliação solicitada · aceita pela Meta", "t-ok");
+    psRefreshAfter(prefix);
+    return;
+  }
+
+  // Falha: mensagem clara, sem registrar como enviada.
+  if (errEl) { errEl.textContent = r.data.error || "Não foi possível enviar."; errEl.hidden = false; }
+  if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = "Fechar"; }
+  if (sendBtn) {
+    // Nunca há nova tentativa imediata: a classificação do servidor diz se e
+    // quando ela será permitida (mostrada na seção do chat após a atualização).
+    if (errEl && r.data.state === "failed") {
+      errEl.textContent += r.data.retryable && r.data.retryAt
+        ? ` Nova tentativa a partir de ${psFmtDate(r.data.retryAt)}.`
+        : " Não é possível tentar novamente para este atendimento.";
+    }
+    sendBtn.disabled = true;
+  }
+  psRefreshAfter(prefix);
+}
+
+function openPostSaleDismiss(prefix) {
+  const ctx = _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  _psModalPrefix = prefix;
+  const options = Object.entries(PS_DISMISS_LABELS).map(([k, l]) =>
+    `<label><input type="radio" name="ps-dismiss-reason" value="${k}"> ${esc(l)}</label>`).join("");
+  psShowModal(`
+    <h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}Dispensar pós-venda</h3>
+    <p class="ps-modal-sub">Cliente: <strong>${esc(ctx.clientName || "—")}</strong></p>
+    <p class="ps-modal-note">Use apenas por motivo operacional. Não dispense para evitar pedir avaliação a clientes insatisfeitos.</p>
+    <div class="ps-dismiss-list">${options}</div>
+    <div class="ps-modal-err" id="ps-modal-err" hidden></div>
+    <div class="ps-modal-actions">
+      <button type="button" class="ps-btn ps-btn-ghost" id="ps-cancel-btn" onclick="closePostSaleModal()">Cancelar</button>
+      <button type="button" class="ps-btn" id="ps-send-btn" onclick="confirmPostSaleDismiss()">Dispensar</button>
+    </div>`);
+}
+
+async function confirmPostSaleDismiss() {
+  const prefix = _psModalPrefix;
+  const ctx = prefix && _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  const reason = document.querySelector('input[name="ps-dismiss-reason"]:checked')?.value;
+  const errEl = document.getElementById("ps-modal-err");
+  if (!reason) { if (errEl) { errEl.textContent = "Escolha um motivo."; errEl.hidden = false; } return; }
+  _psBusy = true;
+  const btn = document.getElementById("ps-send-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "Salvando…"; }
+  let r;
+  try {
+    r = await psPost({ action: "dismiss", phone: ctx.phone, resolutionId: ctx.resolutionId, reason, attendantName: getCurrentAttendant()?.name || null });
+  } catch { r = { ok: false, data: { error: "Falha de conexão." } }; }
+  _psBusy = false;
+  if (r.ok) { closePostSaleModal(); showToast("Pós-venda dispensado", "t-ok"); psRefreshAfter(prefix); return; }
+  if (errEl) { errEl.textContent = r.data.error || "Não foi possível dispensar."; errEl.hidden = false; }
+  if (btn) { btn.disabled = false; btn.textContent = "Dispensar"; }
+}
+
+// Autorização do cliente para pedidos de avaliação e mensagens de pós-venda
+// (registrada com origem e evidência). Não cobre campanhas promocionais.
+async function confirmPostSaleConsent() {
+  const prefix = _psModalPrefix;
+  const ctx = prefix && _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  const errEl = document.getElementById("ps-modal-err");
+  const source = document.querySelector('input[name="ps-consent-source"]:checked')?.value;
+  const note = document.getElementById("ps-consent-note")?.value || "";
+  const confirmed = document.getElementById("ps-consent-confirm")?.checked === true;
+  if (!source || !confirmed) {
+    if (errEl) { errEl.textContent = "Escolha a origem da autorização e confirme que foi o próprio cliente."; errEl.hidden = false; }
+    return;
+  }
+  _psBusy = true;
+  let r;
+  try {
+    r = await psPost({ action: "preference", phone: ctx.phone, change: "consent_granted", source, note, confirmed: true, attendantName: getCurrentAttendant()?.name || null });
+  } catch { r = { ok: false, data: { error: "Falha de conexão." } }; }
+  _psBusy = false;
+  if (!r.ok) { if (errEl) { errEl.textContent = r.data.error || "Não foi possível registrar."; errEl.hidden = false; } return; }
+  showToast("Autorização registrada", "t-ok");
+  psRefreshAfter(prefix);
+  openPostSaleModal(prefix); // recarrega a prévia já com a autorização
+}
+
+// Mudança de preferência manifestada pelo próprio cliente (fora do envio).
+function openPostSalePreference(prefix, change) {
+  const ctx = _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  _psModalPrefix = prefix;
+  const isOptIn = change === "review_opt_in";
+  psShowModal(`
+    <h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}${isOptIn ? "Cliente voltou a aceitar avaliações" : "Registrar nova autorização"}</h3>
+    <p class="ps-modal-sub">Cliente: <strong>${esc(ctx.clientName || "—")}</strong></p>
+    <p class="ps-modal-note">Registre somente se o <strong>próprio cliente</strong> pediu. A alteração fica no histórico de preferências com data, perfil e sessão.${isOptIn ? "" : " A autorização vale para pedidos de avaliação e mensagens de pós-venda; não inclui campanhas promocionais."}</p>
+    ${isOptIn ? "" : `<div class="ps-dismiss-list">${Object.entries({ whatsapp_conversation: "Cliente autorizou por escrito nesta conversa do WhatsApp", in_person: "Cliente autorizou presencialmente ou por telefone", signup_form: "Cadastro/formulário com autorização registrada" }).map(([k, l]) => `<label><input type="radio" name="ps-consent-source" value="${k}"> ${esc(l)}</label>`).join("")}</div>`}
+    <textarea id="ps-consent-note" class="ps-consent-note" maxlength="280" placeholder="Como e quando o cliente pediu"></textarea>
+    <label class="ps-consent-confirm"><input type="checkbox" id="ps-consent-confirm"> Confirmo que o próprio cliente manifestou esta preferência.</label>
+    <div class="ps-modal-err" id="ps-modal-err" hidden></div>
+    <div class="ps-modal-actions">
+      <button type="button" class="ps-btn ps-btn-ghost" onclick="closePostSaleModal()">Cancelar</button>
+      <button type="button" class="ps-btn" onclick="confirmPostSalePreference('${change}')">Registrar</button>
+    </div>`);
+}
+
+async function confirmPostSalePreference(change) {
+  const prefix = _psModalPrefix;
+  const ctx = prefix && _psCtx[prefix];
+  if (!ctx || _psBusy) return;
+  const errEl = document.getElementById("ps-modal-err");
+  const source = document.querySelector('input[name="ps-consent-source"]:checked')?.value || "";
+  const note = document.getElementById("ps-consent-note")?.value || "";
+  const confirmed = document.getElementById("ps-consent-confirm")?.checked === true;
+  if (!confirmed || (change === "consent_granted" && !source)) {
+    if (errEl) { errEl.textContent = "Preencha a origem (quando houver) e confirme que foi o próprio cliente."; errEl.hidden = false; }
+    return;
+  }
+  _psBusy = true;
+  let r;
+  try {
+    r = await psPost({ action: "preference", phone: ctx.phone, change, source, note, confirmed: true, attendantName: getCurrentAttendant()?.name || null });
+  } catch { r = { ok: false, data: { error: "Falha de conexão." } }; }
+  _psBusy = false;
+  if (!r.ok) { if (errEl) { errEl.textContent = r.data.error || "Não foi possível registrar."; errEl.hidden = false; } return; }
+  closePostSaleModal();
+  showToast("Preferência registrada", "t-ok");
+  psRefreshAfter(prefix);
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !document.getElementById("postsale-modal")?.classList.contains("hidden")) {
+    e.stopPropagation();
+    closePostSaleModal();
+  }
+}, true);
+
 function buildResolvedFilterBar(tabId) {
   const bar = document.createElement("div");
   bar.className = "resolved-filter";
@@ -8321,7 +8858,10 @@ function renderPipelineTab(tabId, cols, convs) {
 
     // Filtro aditivo da coluna Resolvidos (busca + período): sem filtro ativo,
     // visibleCards === cards e o comportamento atual não muda em nada.
-    const visibleCards = col.resolved ? _rfApplyFilter(cards) : cards;
+    // Filtro "Pós-venda pendente": aditivo à busca/período e ao pipeline da aba.
+    const _rfCards = col.resolved ? _rfApplyFilter(cards) : cards;
+    const _psCount = col.resolved && _postSaleConfig.uiVisible ? _rfCards.filter(psIsActionable).length : 0;
+    const visibleCards = col.resolved ? psApplyFilter(_rfCards) : cards;
 
     const colEl = document.createElement("div");
     colEl.className = "pipe-col" + (col.resolved ? " col-resolvido" : "");
@@ -8453,7 +8993,7 @@ function renderPipelineTab(tabId, cols, convs) {
     hdr.className = "pipe-col-header";
     const countEl = document.createElement("span");
     countEl.className = "pipe-col-count" + (hasUrgent ? " has-urgent" : "");
-    countEl.textContent = col.resolved && _rfActive()
+    countEl.textContent = col.resolved && (_rfActive() || (_psFilter && _postSaleConfig.uiVisible))
       ? `${visibleCards.length}/${cards.length}`
       : cards.length;
     hdr.innerHTML = `<span class="pipe-col-dot" style="background:${col.color}"></span><span class="pipe-col-label">${esc(col.label)}</span>`;
@@ -8490,6 +9030,9 @@ function renderPipelineTab(tabId, cols, convs) {
     if (col.resolved && (_rfOpen || _rfActive())) {
       colEl.appendChild(buildResolvedFilterBar(tabId));
     }
+    if (col.resolved && _postSaleConfig.uiVisible && (_psCount > 0 || _psFilter)) {
+      colEl.appendChild(buildPostSaleFilterChip(tabId, _psCount));
+    }
 
     const cardsEl = document.createElement("div");
     cardsEl.className = "pipe-col-cards";
@@ -8497,7 +9040,9 @@ function renderPipelineTab(tabId, cols, convs) {
     if (!visibleCards.length) {
       const empty = document.createElement("div");
       empty.className = "empty-col";
-      empty.textContent = col.resolved && _rfActive() && cards.length
+      empty.textContent = col.resolved && _psFilter && _postSaleConfig.uiVisible && cards.length
+        ? "Nenhum pós-venda pendente"
+        : col.resolved && _rfActive() && cards.length
         ? "Nenhum resolvido encontrado para o filtro"
         : "Nenhuma conversa";
       cardsEl.appendChild(empty);
@@ -8614,6 +9159,7 @@ function buildCard(c, col, cols) {
 
   const errText = getTemplateErrorText(c.lastTemplateError);
   const errTooltip = errText ? `Motivo: ${errText}` : "Mensagem não entregue. A Meta recusou o envio.";
+  const _psInd = isResolved ? psCardIndicatorHTML(c) : "";
 
   card.innerHTML = `
     <span class="card-status-dot"
@@ -8707,7 +9253,7 @@ function buildCard(c, col, cols) {
             title="Resolver atendimento">✓ Finalizar</button>` : ""}
       </div>
       ${buildExpandBody(c, clientType)}
-      ${isResolved && c.resolvedAt ? `<div style="font-size:.61rem;color:var(--text-muted);text-align:center;padding-top:4px">Resolvido ${relTime(c.resolvedAt)}</div>` : ""}
+      ${isResolved && (c.resolvedAt || _psInd) ? `<div class="card-resolved-line">${c.resolvedAt ? `<span>Resolvido ${relTime(c.resolvedAt)}</span>` : ""}${c.resolvedAt && _psInd ? `<span aria-hidden="true">·</span>` : ""}${_psInd}</div>` : ""}
       ${!isResolved ? `<div class="mob-stage-mover" onclick="event.stopPropagation()">
         <span class="mob-stage-label">Etapa:</span>
         <select class="mob-stage-select" onclick="event.stopPropagation()" onchange="mobChangeStage('${esc(c.phone)}','${clientType}',this)">
@@ -9811,6 +10357,7 @@ async function openConvsChat(phone, redisKey, isArchive) {
     <div id="convs-chat-body">
       <!-- Barra de janela de 24h -->
       <div class="window-status-bar ws-unknown" id="convs-window-bar"></div>
+      <div class="postsale-bar hidden" id="convs-postsale" aria-live="polite"></div>
       <div class="dupe-tab-warning hidden" id="convs-dupe-warning">
         ⚠️ Esta conversa está aberta em outra aba. Evite editar ao mesmo tempo para não perder informações.
       </div>
@@ -10438,6 +10985,22 @@ function appendBubble(container, msg, optimistic = false, history = null, histor
     _ttext.style.cssText = "font-size:.78rem;color:var(--text-secondary,#5a6380);line-height:1.45;";
     _ttext.textContent = msg.templateText || "Mensagem aprovada enviada ao cliente para reabrir a conversa.";
     _tcard.appendChild(_ttext);
+    // Pós-venda: registro com atendente, botão, horário e status de entrega.
+    if (msg.postSaleReview) {
+      _ttitle.textContent = msg.content || "Solicitação de avaliação no Google enviada.";
+      _ttext.style.whiteSpace = "pre-wrap";
+      if (msg.templateButtonText) {
+        const _tbtn = document.createElement("div");
+        _tbtn.style.cssText = "font-size:.76rem;color:#0a7cff;font-weight:600;margin-top:6px;";
+        _tbtn.textContent = `🔗 ${msg.templateButtonText}`;
+        _tcard.appendChild(_tbtn);
+      }
+      const _tmeta = document.createElement("div");
+      _tmeta.style.cssText = "font-size:.66rem;color:var(--text-muted,#9aa0b4);margin-top:5px;";
+      const _tst = { accepted: "aceita pela Meta", sent: "enviada", delivered: "entregue", read: "lida", failed: "não entregue" }[msg.deliveryStatus] || "";
+      _tmeta.textContent = [psFmtDate(msg.createdAt), _tst].filter(Boolean).join(" · ");
+      _tcard.appendChild(_tmeta);
+    }
     _twrap.appendChild(_tcard);
     container.appendChild(_twrap);
     return;
@@ -13153,6 +13716,9 @@ function lockComposerResolved(prefix, phone, clientType) {
 }
 
 function updateWindowUI(prefix, data) {
+  // Seção de pós-venda acompanha cada atualização da conversa (inclusive o
+  // caminho rápido do polling, que não re-renderiza as mensagens).
+  try { renderPostSaleBar(prefix, data); } catch (e) { console.warn("[postsale]", e); }
   const bar  = document.getElementById(`${prefix}-window-bar`);
   if (!bar) return;
 
@@ -14856,11 +15422,18 @@ function renderMobStageCards(tabId, stage) {
     } else if (badge) badge.remove();
   });
   container.innerHTML = "";
-  if (!cards.length) {
-    container.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:32px 16px;font-size:.8rem;opacity:.7">Nenhuma conversa nesta etapa</div>';
+  // Pós-venda pendente (mobile): mesmo filtro/contador da coluna Resolvidos.
+  let _mobCards = cards;
+  if (stage === "resolvido" && _postSaleConfig.uiVisible) {
+    const _psCountMob = cards.filter(psIsActionable).length;
+    if (_psCountMob > 0 || _psFilter) container.appendChild(buildPostSaleFilterChip(tabId, _psCountMob, "mob-postsale-filter"));
+    _mobCards = psApplyFilter(cards);
+  }
+  if (!_mobCards.length) {
+    container.insertAdjacentHTML("beforeend", `<div style="text-align:center;color:var(--text-muted);padding:32px 16px;font-size:.8rem;opacity:.7">${cards.length && _psFilter && stage === "resolvido" ? "Nenhum pós-venda pendente" : "Nenhuma conversa nesta etapa"}</div>`);
     return;
   }
-  cards
+  _mobCards
     .sort(function(a,b){ return (PRIORITY_ORDER[computePriority(a).level]??3)-(PRIORITY_ORDER[computePriority(b).level]??3); })
     .forEach(function(cv){ container.appendChild(buildCard(cv, col, cols)); });
 }
@@ -17405,6 +17978,12 @@ function orgPrintList() { orgGenerateOrgFile(); }
 </div>
 
 <!-- ══════ MODAL AVISO REPLY + ANEXO + TEXTO ══════ -->
+<!-- Pós-venda manual: confirmação da solicitação de avaliação no Google.
+     Abrir a prévia não envia nada; só "Enviar template" chama /api/post-sale. -->
+<div id="postsale-modal" class="modal-overlay hidden" onclick="if(event.target===this) closePostSaleModal()" role="dialog" aria-modal="true" aria-labelledby="ps-modal-title">
+  <div class="ps-modal-box" id="ps-modal-box" onclick="event.stopPropagation()"></div>
+</div>
+
 <div id="reply-warn-modal" class="modal-overlay hidden" onclick="closeReplyWarnModal()">
   <div class="reply-warn-box" onclick="event.stopPropagation()">
     <h3 class="reply-warn-title">Não é possível enviar assim</h3>
