@@ -9,7 +9,6 @@ import {
   classifyClientSignals,
   isSubstantiveText,
   buildHandoffAck,
-  sanitizeOpening,
   neutralErrorReply,
   applyHandoffState,
   HANDOFF_REASONS,
@@ -175,13 +174,15 @@ describe("decisão estruturada (ferramenta registrar_decisao)", () => {
   const resp = (input) => ({ content: [{ type: "tool_use", name: DECISION_TOOL_NAME, input }] });
   test("extrai e normaliza a decisão", () => {
     const d = extractDecision(resp({ acao: "encaminhar", motivo: "estoque_preco", prioridade: "alta", mensagem: "  Tem sim!  ", resumo: "caneta de tecido laranja", itens: ["caneta laranja", "", 7] }));
-    assert.deepEqual(d, { acao: "encaminhar", motivo: "estoque_preco", prioridade: "alta", mensagem: "Tem sim!", resumo: "caneta de tecido laranja", itens: ["caneta laranja"] });
+    // `mensagem` (texto livre do modelo) não faz mais parte da decisão: nunca chega ao cliente.
+    assert.deepEqual(d, { acao: "encaminhar", motivo: "estoque_preco", prioridade: "alta", topico: null, pergunta: null, resumo: "caneta de tecido laranja", itens: ["caneta laranja"] });
   });
   test("valores inválidos caem em defaults seguros", () => {
     const d = extractDecision(resp({ acao: "responder", motivo: "inventado", prioridade: "máxima", mensagem: 42, resumo: "x" }));
     assert.equal(d.motivo, "outro");
     assert.equal(d.prioridade, "normal");
-    assert.equal(d.mensagem, "");
+    assert.equal("mensagem" in d, false);
+    assert.equal(d.topico, null);
   });
   test("sem ferramenta, ação desconhecida ou input inválido → null (caminho legado)", () => {
     assert.equal(extractDecision({ content: [{ type: "text", text: "oi" }] }), null);
@@ -207,17 +208,10 @@ describe("textos de encaminhamento gerados pelo sistema", () => {
       assert.doesNotMatch(t, /\?/, reason);
     }
   });
-  test("reclamação com urgência cita a urgência; abertura 'Tem sim!' entra no texto de estoque", () => {
+  test("reclamação com urgência cita a urgência; estoque/preço nunca diz 'Tem sim'", () => {
     assert.match(buildHandoffAck({ reason: "reclamacao", priority: "alta" }), /urg[eê]ncia/i);
-    assert.match(buildHandoffAck({ reason: "estoque_preco", opening: "Tem sim!" }), /^Tem sim! Vou passar para a equipe/);
-  });
-  test("sanitizeOpening recusa abertura longa, com quebra de linha ou que promete equipe", () => {
-    assert.equal(sanitizeOpening("Tem sim!"), "Tem sim!");
-    assert.equal(sanitizeOpening("Tem sim! Vou checar com a equipe"), null);
-    assert.equal(sanitizeOpening("x".repeat(80)), null);
-    assert.equal(sanitizeOpening("a\nb"), null);
-    assert.equal(sanitizeOpening(""), null);
-    assert.equal(sanitizeOpening(null), null);
+    assert.equal(buildHandoffAck({ reason: "estoque_preco" }), "Vou passar para a equipe conferir se temos esse item e te informar o valor.");
+    assert.doesNotMatch(buildHandoffAck({ reason: "estoque_preco", context: "vocês têm caneta?" }), /tem sim/i);
   });
   test("o texto neutro de erro não promete atendimento humano", () => {
     assert.equal(detectTeamPromise(neutralErrorReply()), false);

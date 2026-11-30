@@ -7,6 +7,7 @@
 
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
+import { persistSession, persistSetting } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -63,7 +64,7 @@ async function handlePost(req, res) {
     try {
       const now  = new Date().toISOString();
       const data = { enabled, updatedAt: now, updatedBy: updatedBy || null };
-      await getRedis().set("sartec:settings:pjLunchMode", JSON.stringify(data));
+      await persistSetting(getRedis(), "pjLunchMode", data);
       console.log(`[active-attendant] 🍽️  pjLunchMode=${enabled} por ${updatedBy || "?"}`);
       return res.status(200).json({ success: true, ...data });
     } catch (err) {
@@ -95,7 +96,7 @@ async function handlePost(req, res) {
       session.activeAttendant   = null;
       session.activeAttendantAt = null;
 
-      await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       console.log(`[active-attendant] 🧹 Atendimento liberado para +${phone}`);
       return res.status(200).json({ success: true });
     } catch (err) {
@@ -134,7 +135,7 @@ async function handlePost(req, res) {
       };
       session.activeAttendantAt = new Date().toISOString();
 
-      await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       console.log(`[active-attendant] 🔄 Renovado +${phone} → ${attendant.name}`);
       return res.status(200).json({ success: true });
     } catch (err) {
@@ -166,7 +167,7 @@ async function handlePost(req, res) {
     };
     session.activeAttendantAt = new Date().toISOString();
 
-    await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+    await persistSession(redis, phone, session, { ttl: SESSION_TTL });
 
     console.log(`[active-attendant] ✅ +${phone} → ${attendant.name}`);
     return res.status(200).json({ success: true });

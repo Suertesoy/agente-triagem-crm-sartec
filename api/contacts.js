@@ -7,6 +7,7 @@
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { persistSession, persistContact } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -116,7 +117,7 @@ async function handleReopen(req, res) {
 
         session.lastDate       = today;
         session.lastActivityAt = now;
-        await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+        await persistSession(redis, phone, session, { ttl: SESSION_TTL });
         finalSession = session;
       } else {
         // Sessão inexistente — criar sessão mínima
@@ -136,7 +137,7 @@ async function handleReopen(req, res) {
           windowExpiresAt:      null,
           createdFromContact:   true,
         };
-        await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+        await persistSession(redis, phone, session, { ttl: SESSION_TTL });
         finalSession = session;
       }
     });
@@ -148,7 +149,7 @@ async function handleReopen(req, res) {
       contact.lastActivityAt         = now;
       contact.lastSeenAt             = now;
       contact.updatedAt              = now;
-      await redis.set(`sartec:contact:${phone}`, JSON.stringify(contact));
+      await persistContact(redis, phone, contact);
     } catch (err) {
       console.error("[contacts/reopen] ❌ Erro ao atualizar contato:", err.message);
     }
@@ -202,7 +203,7 @@ async function handleUpdate(req, res) {
     if (contactNotes !== undefined) contact.contactNotes = String(contactNotes).trim().slice(0, 500);
     contact.updatedAt = now;
 
-    await redis.set(`sartec:contact:${phone}`, JSON.stringify(contact));
+    await persistContact(redis, phone, contact);
 
     // Propaga clientName, clientType e demandType para a sessão ativa, sem tocar em status/pipeline/histórico
     if (clientName !== undefined || clientType !== undefined || demandType) {
@@ -213,7 +214,7 @@ async function handleUpdate(req, res) {
         if (clientName !== undefined) session.clientName = String(clientName).trim().slice(0, 120) || session.clientName;
         if (clientType !== undefined) session.clientType = clientType;
         if (demandType)               session.demandType = demandType;
-        await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+        await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       });
     }
 

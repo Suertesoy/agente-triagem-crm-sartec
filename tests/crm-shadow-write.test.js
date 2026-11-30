@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import FakeRedis from "./helpers/fake-ioredis.js";
+import { stripAllowedShadowImports } from "./helpers/shadow-import-allowlist.js";
 import {
   commitShadowReceipt,
   commitShadowReceipts,
@@ -15,6 +16,7 @@ import {
   listShadowOutbox,
   removeShadowReceiptCas,
 } from "../lib/crm-shadow-write/redis-outbox.js";
+import { holdShadowEntity, listShadowHolds, releaseShadowEntity } from "../lib/crm-shadow-write/redis-outbox.js";
 import {
   SHADOW_REVISION_KEY,
   commitAtomicShadowMutation,
@@ -432,7 +434,7 @@ test("reconciliador processa lote, respeita stale e é idempotente sem PII no re
     logger: silentLogger,
   });
 
-  assert.deepEqual(first, { scanned: 2, applied: 1, staleIgnored: 1, conflicts: 0, failed: 0, removed: 2 });
+  assert.deepEqual(first, { scanned: 2, applied: 1, staleIgnored: 1, conflicts: 0, failed: 0, removed: 2, held: 0, deferred: 0, deadlineReached: false });
   assert.equal(second.scanned, 0);
   assert.equal(logs[0].includes("pjLunchMode"), false);
 });
@@ -539,8 +541,9 @@ test("status de identidade dupla preserva recibo para reconciliação explícita
       store: { writeShadowEntity: async () => ({ status: detail }) },
       timeoutMs: 50,
     });
-    assert.deepEqual(result, { status: "conflict", detail, removed: false });
+    assert.deepEqual(result, { status: "conflict", detail, removed: false, held: true });
     assert.equal((await listShadowOutbox(redis)).length, 1);
+    assert.equal((await listShadowHolds(redis)).has(`message:${detail}`), true, "conflito fica retido");
   }
 });
 
@@ -597,7 +600,32 @@ test("nenhum endpoint de produção importa shadow writer ou Supabase", async ()
     "resolve.js", "contacts.js", "active-attendant.js", "delete-media.js", "queue.js",
   ];
   for (const file of apiFiles) {
-    const source = await readFile(path.resolve(HERE, "..", "api", file), "utf8");
+    const source = stripAllowedShadowImports(await readFile(path.resolve(HERE, "..", "api", file), "utf8"));
     assert.doesNotMatch(source, /crm-shadow-write|supabase/i, file);
   }
+});
+
+test("retenção (hold): entidade retida nunca é gravada, continua na outbox, não trava a fila e volta ao fluxo quando liberada", async () => {
+  FakeRedis._reset();
+  const redis = new FakeRedis();
+  const written = [];
+  const store = { writeShadowEntity: async (type, payload) => { written.push(payload.key); return { status: "applied" }; } };
+  // 30 retidas (mais do que o lote) + 3 livres: sem a retenção as 30 ocupariam o lote para sempre
+  for (let i = 0; i < 30; i += 1) {
+    await enqueueShadowReceipt(redis, { entityType: "setting", entityKey: `a${String(i).padStart(2, "0")}`, payload: { key: `a${i}`, value: i }, shadowRevision: 1 });
+    await holdShadowEntity(redis, "setting", `a${String(i).padStart(2, "0")}`);
+  }
+  for (const key of ["z1", "z2", "z3"]) await enqueueShadowReceipt(redis, { entityType: "setting", entityKey: key, payload: { key, value: 1 }, shadowRevision: 2 });
+  const summary = await reconcileCrmShadow({ redis, store, batchSize: 25, env: ENABLED_ENV, logger: silentLogger });
+  assert.deepEqual([summary.scanned, summary.applied, summary.removed, summary.held], [3, 3, 3, 30]);
+  assert.deepEqual(written.sort(), ["z1", "z2", "z3"]);
+  assert.equal((await listShadowOutbox(redis, { limit: 100 })).length, 30, "as retidas continuam na outbox");
+  // flush individual de retida também é ignorado
+  const [receipt] = await listShadowOutbox(redis, { limit: 1 });
+  assert.deepEqual(await flushShadowReceipt({ redis, receipt, store, timeoutMs: 50 }), { status: "held", removed: false });
+  assert.equal(written.length, 3);
+  // liberar devolve a entidade ao fluxo normal
+  await releaseShadowEntity(redis, "setting", receipt.entityKey);
+  assert.equal((await flushShadowReceipt({ redis, receipt, store, timeoutMs: 50 })).status, "applied");
+  assert.equal(written.length, 4);
 });

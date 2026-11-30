@@ -7,6 +7,7 @@
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { persistSession, persistContact, persistPipelineOrder } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -42,7 +43,7 @@ async function upsertContact(redis, phone, incoming) {
       lastPipelineStatus:     incoming.lastPipelineStatus     || prev.lastPipelineStatus     || "",
       updatedAt:              now,
     };
-    await redis.set(key, JSON.stringify(updated));
+    await persistContact(redis, phone, updated);
   } catch (err) {
     console.error("[Contact] ❌ upsertContact:", err.message);
   }
@@ -83,7 +84,7 @@ async function handler(req, res) {
       const rawOrder = await redis.get("sartec:pipelineOrder");
       const pipelineOrder = rawOrder ? JSON.parse(rawOrder) : {};
       pipelineOrder[`${clientType}:${columnKey}`] = order;
-      await redis.set("sartec:pipelineOrder", JSON.stringify(pipelineOrder), "EX", SESSION_TTL);
+      await persistPipelineOrder(redis, pipelineOrder, `${clientType}:${columnKey}`, { ttl: SESSION_TTL });
       console.log(`[update-card] 📌 pipelineOrder ${clientType}:${columnKey} = ${order.length} cards`);
       return res.status(200).json({ success: true });
     } catch (err) {
@@ -116,7 +117,7 @@ async function handler(req, res) {
         }
       }
 
-      await redis.set(`sartec:${phone}`, JSON.stringify(session), "EX", SESSION_TTL);
+      await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       savedSession = session;
     });
 

@@ -27,6 +27,7 @@
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -345,12 +346,7 @@ async function markTemplateSent(phone, templateType, { clientName, clientType, v
         session.history.push(_tmplEntry);
       }
 
-      await redis.set(
-        `sartec:${phone}`,
-        JSON.stringify(session),
-        "EX",
-        SESSION_TTL
-      );
+      await persistSession(redis, phone, session, { ttl: SESSION_TTL });
 
       historyPersisted = true;
       console.log(

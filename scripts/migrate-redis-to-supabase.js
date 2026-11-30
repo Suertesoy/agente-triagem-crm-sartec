@@ -6,7 +6,9 @@ import Redis from "ioredis";
 import {
   RedisCrmStore,
   SupabaseCrmStore,
+  deterministicUuid,
   mapPipelineOrder,
+  mapPostSaleFeedback,
   mapRedisContact,
   mapRedisSession,
   normalizeSartecPhone,
@@ -36,7 +38,7 @@ function recordShadowResult(counters, entity, result) {
   counters.shadowStaleIgnored[entity] += result.staleIgnored ?? (result.status === "stale_ignored" ? 1 : 0);
 }
 
-function checksumPlan(customers, conversations, messages, pipelineRows) {
+function checksumPlan(customers, conversations, messages, pipelineRows, feedbackRows = []) {
   const hash = createHash("sha256");
   const groups = [
     customers.slice().sort((a, b) => a.phone.localeCompare(b.phone)),
@@ -45,6 +47,7 @@ function checksumPlan(customers, conversations, messages, pipelineRows) {
     pipelineRows.slice().sort((a, b) =>
       `${a.client_type}:${a.column_key}`.localeCompare(`${b.client_type}:${b.column_key}`)
     ),
+    feedbackRows.slice().sort((a, b) => a.id.localeCompare(b.id)),
   ];
   for (const group of groups) {
     hash.update("[");
@@ -414,6 +417,7 @@ Contagens
   base64 sem R2 válido:     ${report.counters.legacyBase64WithoutR2}
   templates/eventos:        ${report.counters.templates}
   linhas de pipeline:       ${report.counters.pipelineRows}
+  linhas de feedback:       ${report.counters.feedbackRows}
 
 Resultado do catch-up administrativo
   aplicados: ${JSON.stringify(report.counters.shadowApplied)}
@@ -446,10 +450,12 @@ ${report.mode === "DRY RUN" ? "Nenhuma escrita foi realizada no Supabase." : "Im
 }
 
 export async function buildPlan(redisStore, { commit = false, inspectR2Object = null } = {}) {
-  const [contactEntries, sessionEntries, pipelineEntry] = await Promise.all([
+  const [contactEntries, sessionEntries, pipelineEntry, feedbackEntries, settingsEntries] = await Promise.all([
     redisStore.contactEntries(),
     redisStore.sessionEntries(),
     redisStore.pipelineOrderEntry(),
+    typeof redisStore.feedbackEntries === "function" ? redisStore.feedbackEntries() : [],
+    typeof redisStore.settingsEntries === "function" ? redisStore.settingsEntries() : [],
   ]);
 
   const report = {
@@ -464,9 +470,11 @@ export async function buildPlan(redisStore, { commit = false, inspectR2Object = 
       media: 0,
       templates: 0,
       pipelineRows: 0,
+      feedbackRows: 0,
       invalidJson: 0,
       invalidSessions: 0,
       invalidHistoryItems: 0,
+      invalidFeedbackEntries: 0,
       messagesWithoutTimestamp: 0,
       exactDuplicates: 0,
       consolidatedDuplicates: 0,
@@ -477,10 +485,10 @@ export async function buildPlan(redisStore, { commit = false, inspectR2Object = 
       legacyBase64Bytes: 0,
       legacyBase64WithoutR2: 0,
       largestLegacyBase64Bytes: 0,
-      shadowApplied: { customers: 0, conversations: 0, messages: 0, pipelineRows: 0 },
-      shadowStaleIgnored: { customers: 0, conversations: 0, messages: 0, pipelineRows: 0 },
+      shadowApplied: { customers: 0, conversations: 0, messages: 0, pipelineRows: 0, feedbackRows: 0 },
+      shadowStaleIgnored: { customers: 0, conversations: 0, messages: 0, pipelineRows: 0, feedbackRows: 0 },
     },
-    unmapped: { contact: {}, session: {}, message: {} },
+    unmapped: { contact: {}, session: {}, message: {}, feedback: {} },
     normalizedFallbacks: {},
     duplicates: { exactIds: [], consolidatedSamples: [], conflictSamples: [] },
     checksum: null,
@@ -581,6 +589,34 @@ export async function buildPlan(redisStore, { commit = false, inspectR2Object = 
     }
   }
 
+  // feedback: customer_id/conversation_id são determinísticos a partir do
+  // phone — mesma função usada pelo mapper para as próprias linhas de
+  // conversation/customer — não exigem nenhum resultado de upsert anterior.
+  const feedbackRows = [];
+  for (const entry of feedbackEntries) {
+    if (entry.error) {
+      report.counters.invalidJson += 1;
+      report.counters.invalidFeedbackEntries += 1;
+      continue;
+    }
+    if (!entry.exists) continue;
+    try {
+      const record = entry.value;
+      const phone = normalizeSartecPhone(record?.phone || entry.key.slice("sartec:feedback:".length));
+      const mapped = mapPostSaleFeedback({
+        record,
+        customerId: deterministicUuid("sartec-customer", phone),
+        conversationId: deterministicUuid("sartec-conversation", `sartec:${phone}`),
+      });
+      feedbackRows.push(mapped.feedback);
+      incrementFieldCounts(report.unmapped.feedback, mapped.unmappedFields);
+    } catch {
+      report.counters.invalidFeedbackEntries += 1;
+    }
+  }
+
+  const settingsRows = settingsEntries.map((entry) => ({ key: entry.key, value: entry.value }));
+
   const phoneByConversationId = new Map(
     conversations.map((conversation) => [
       conversation.id,
@@ -620,6 +656,12 @@ export async function buildPlan(redisStore, { commit = false, inspectR2Object = 
         `${row.client_type}:${row.column_key}`
       );
     }),
+    ...feedbackRows.map(async (row) => {
+      row.shadow_revision = await readEntityRevision("feedback", row.id);
+    }),
+    ...settingsRows.map(async (row) => {
+      row.shadow_revision = await readEntityRevision("setting", row.key);
+    }),
   ]);
 
   report.counters.customers = contactsByPhone.size;
@@ -627,9 +669,10 @@ export async function buildPlan(redisStore, { commit = false, inspectR2Object = 
   report.counters.historyItems = messages.length;
   report.counters.messages = uniqueMessages.length;
   report.counters.pipelineRows = pipelineRows.length;
+  report.counters.feedbackRows = feedbackRows.length;
 
   const customers = [...contactsByPhone.values()].sort((a, b) => a.phone.localeCompare(b.phone));
-  report.checksum = checksumPlan(customers, conversations, uniqueMessages, pipelineRows);
+  report.checksum = checksumPlan(customers, conversations, uniqueMessages, pipelineRows, feedbackRows);
 
   return {
     report,
@@ -637,6 +680,8 @@ export async function buildPlan(redisStore, { commit = false, inspectR2Object = 
     conversations,
     messages: uniqueMessages,
     pipelineRows,
+    feedbackRows,
+    settingsRows,
   };
 }
 
@@ -699,22 +744,331 @@ export async function commitPlan(plan, {
   }
 }
 
-async function main() {
-  const args = new Set(process.argv.slice(2));
-  const allowedArgs = new Set(["--commit", "--help"]);
-  const unknownArgs = [...args].filter((arg) => !allowedArgs.has(arg));
-  if (args.has("--help")) {
-    console.log(`Uso:
-  node scripts/migrate-redis-to-supabase.js           # dry-run (somente leitura)
-  node scripts/migrate-redis-to-supabase.js --commit  # gravação explícita
+// ============================================================
+// Gate D — checkpoint/resume.
+//
+// Correção contra duplicação já vem das próprias RPCs (upsert condicional por
+// shadow_revision / on conflict determinístico) — isso é verdade com ou sem
+// checkpoint, comprovado pelos testes do Gate B/C. O que o checkpoint agrega
+// é EFICIÊNCIA (não reenviar o que já foi confirmado) e PROGRESSO observável
+// entre execuções, não correção por si só.
+//
+// Cada "lane" processa uma lista de itens já ordenada por uma chave estável
+// (phone, redis_key, id, "clientType:columnKey") em lotes de tamanho fixo.
+// O checkpoint grava, por lane, o CONJUNTO de chaves já confirmadas — não um
+// índice de cursor — por isso continua correto mesmo se o Redis mudar entre
+// duas execuções: um item novo nunca aparece no conjunto "já feito" (é
+// processado normalmente); um item já confirmado que mudou de conteúdo é
+// IGNORADO nesta retomada (fica para o catch-up/reconciliador, de propósito
+// — retomar não é reconciliar).
+// ============================================================
 
-Para --commit, SUPABASE_CRM_ENABLED deve ser true e todos os guard rails devem estar zerados.`);
+const CHECKPOINT_LANES = ["customers", "conversations", "feedbackRows", "messages", "pipelineRows"];
+
+export function createCheckpointState(serialized = null) {
+  const source = serialized && typeof serialized === "object" ? serialized : {};
+  const state = {};
+  for (const lane of CHECKPOINT_LANES) state[lane] = new Set(source[lane] || []);
+  return state;
+}
+
+export function serializeCheckpoint(state) {
+  const out = {};
+  for (const lane of CHECKPOINT_LANES) out[lane] = [...(state[lane] || [])];
+  return out;
+}
+
+function chunkArray(list, size) {
+  const chunks = [];
+  for (let index = 0; index < list.length; index += size) chunks.push(list.slice(index, index + size));
+  return chunks;
+}
+
+function summarizeSingularResults(results) {
+  return results.reduce((summary, result) => {
+    if (result.status === "applied") summary.applied += 1;
+    else if (result.status === "stale_ignored") summary.staleIgnored += 1;
+    else summary.other += 1;
+    return summary;
+  }, { applied: 0, staleIgnored: 0, other: 0 });
+}
+
+// Descreve as 5 lanes resumíveis. Toda ordenação é por chave estável — a
+// mesma ordem sempre que a mesma chave existir, independente de quando o
+// item foi lido do Redis.
+function buildLanes(plan) {
+  return [
+    {
+      name: "customers",
+      items: plan.customers.slice().sort((a, b) => a.phone.localeCompare(b.phone)),
+      keyOf: (item) => item.phone,
+      upsertBatch: async (store, batch) => summarizeSingularResults(
+        await Promise.all(batch.map((item) => store.upsertCustomer(item)))
+      ),
+    },
+    {
+      name: "conversations",
+      items: plan.conversations.slice().sort((a, b) => a.redis_key.localeCompare(b.redis_key)),
+      keyOf: (item) => item.redis_key,
+      upsertBatch: async (store, batch) => summarizeSingularResults(
+        await Promise.all(batch.map((item) => store.upsertConversation(item)))
+      ),
+    },
+    {
+      name: "feedbackRows",
+      items: plan.feedbackRows.slice().sort((a, b) => a.id.localeCompare(b.id)),
+      keyOf: (item) => item.id,
+      upsertBatch: async (store, batch) => summarizeSingularResults(
+        await Promise.all(batch.map((item) => store.upsertFeedback(item)))
+      ),
+    },
+    {
+      name: "messages",
+      items: plan.messages.slice().sort((a, b) => a.id.localeCompare(b.id)),
+      keyOf: (item) => item.id,
+      upsertBatch: async (store, batch) => {
+        // Fail-closed: mensagens só são escritas pela via guardada, que NUNCA sobrescreve outra
+        // mensagem histórica na mesma posição. Retidas ficam fora do checkpoint (heldKeys).
+        if (typeof store.upsertMessagesGuarded !== "function") {
+          throw new Error("store sem upsertMessagesGuarded: escrita de mensagens recusada (guarda de identidade obrigatória).");
+        }
+        const result = await store.upsertMessagesGuarded(batch, batch.length);
+        return {
+          applied: result.applied, staleIgnored: result.staleIgnored, other: result.other,
+          held: result.held, heldKeys: new Set(result.held.map((entry) => entry.id)),
+        };
+      },
+    },
+    {
+      name: "pipelineRows",
+      items: plan.pipelineRows.slice().sort((a, b) =>
+        `${a.client_type}:${a.column_key}`.localeCompare(`${b.client_type}:${b.column_key}`)
+      ),
+      keyOf: (item) => `${item.client_type}:${item.column_key}`,
+      upsertBatch: async (store, batch) => {
+        const result = await store.upsertPipelineOrder(batch);
+        return { applied: result.applied, staleIgnored: result.staleIgnored, other: result.other };
+      },
+    },
+  ];
+}
+
+// Conjunto de chaves de cada lane no plano atual — mesma chave que o
+// checkpoint grava. Permite detectar chaves checkpointadas que sumiram do Redis.
+export function planLaneKeys(plan) {
+  return Object.fromEntries(
+    buildLanes(plan).map((lane) => [lane.name, new Set(lane.items.map((item) => lane.keyOf(item)))])
+  );
+}
+
+export const RESUMABLE_LANE_ORDER = CHECKPOINT_LANES.slice();
+
+// Progresso por lane contra o plano ATUAL e um checkpoint (Set ou array por
+// lane). pending = itens atuais do plano cuja chave NÃO está no checkpoint —
+// nunca total - checkpointed, porque chaves checkpointadas removidas da fonte
+// também contam em `checkpointed`. Só agregados numéricos, nunca chaves.
+export function lanePlanProgress(plan, checkpoint) {
+  const laneKeys = planLaneKeys(plan);
+  return Object.fromEntries(CHECKPOINT_LANES.map((name) => {
+    const done = new Set(checkpoint?.[name] || []);
+    const current = laneKeys[name];
+    let pending = 0;
+    for (const key of current) if (!done.has(key)) pending += 1;
+    let missing = 0;
+    for (const key of done) if (!current.has(key)) missing += 1;
+    return [name, { total: current.size, checkpointed: done.size, missing_from_source: missing, pending }];
+  }));
+}
+
+/**
+ * Commit resumível: idêntico em garantias ao commitPlan (mesmas RPCs, mesmo
+ * guard rail assertCommitAllowed), mas processado em lotes com checkpoint
+ * persistido a cada lote via store.updateMigrationRunProgress. Pode ser
+ * interrompido a qualquer momento (processo morto, --max-batches atingido)
+ * e retomado depois com o MESMO runId + o checkpoint devolvido.
+ *
+ * stopAfterLane (opcional): as lanes continuam sendo percorridas na ordem
+ * fixa — nenhuma lane anterior com pendência é pulada — mas, ao concluir a
+ * lane indicada, a execução PARA e a lane seguinte nunca é iniciada, mesmo
+ * que sobrem lotes. Se a lane indicada ainda tiver pendência ao esgotar
+ * maxBatches, vale a parada normal por maxBatches.
+ *
+ * Retorna { status: "completed" | "paused", checkpoint, batchesProcessed, counters }.
+ * Nunca lança por causa de --max-batches — isso é parada segura, não falha.
+ */
+export async function commitPlanResumable(plan, {
+  store = new SupabaseCrmStore(),
+  supabaseEnabled = isSupabaseCrmEnabled(),
+  runId,
+  checkpoint = createCheckpointState(),
+  batchSize = 50,
+  maxBatches = Infinity,
+  stopAfterLane = null,
+  onProgress = () => {},
+} = {}) {
+  assertCommitAllowed(plan.report, { supabaseEnabled });
+  if (!runId) throw new Error("commitPlanResumable requer runId (crie com store.startMigrationRun antes de chamar).");
+  if (stopAfterLane !== null && !CHECKPOINT_LANES.includes(stopAfterLane)) {
+    throw new Error("commitPlanResumable: stopAfterLane inválido.");
+  }
+
+  const lanes = buildLanes(plan);
+  let batchesProcessed = 0;
+  let status = "completed";
+  let stoppedAtLane = null;
+  const heldEntries = [];
+
+  try {
+    for (const lane of lanes) {
+      const done = checkpoint[lane.name];
+      const pending = lane.items.filter((item) => !done.has(lane.keyOf(item)));
+      const batches = chunkArray(pending, batchSize);
+
+      for (const [batchIndex, batch] of batches.entries()) {
+        if (batchesProcessed >= maxBatches) {
+          status = "paused";
+          break;
+        }
+
+        const summary = addSummaryToCounters(plan.report.counters, lane.name, await lane.upsertBatch(store, batch));
+        // Itens retidos por colisão NÃO entram no checkpoint: continuam pendentes e explícitos.
+        const heldKeys = summary.heldKeys || new Set();
+        for (const item of batch) {
+          if (heldKeys.has(lane.keyOf(item))) continue;
+          done.add(lane.keyOf(item));
+        }
+        for (const entry of summary.held || []) heldEntries.push({ lane: lane.name, ...entry });
+        batchesProcessed += 1;
+
+        await store.updateMigrationRunProgress(runId, {
+          counters: { ...plan.report.counters, checkpoint: serializeCheckpoint(checkpoint) },
+        });
+
+        onProgress({
+          phase: lane.name,
+          batchIndex,
+          totalBatches: batches.length,
+          itemsInBatch: batch.length,
+          batchSummary: summary,
+        });
+      }
+
+      if (status === "paused") break;
+
+      // Lane indicada concluída: nunca começa a seguinte. Só fica "paused" se
+      // alguma lane posterior ainda tiver pendência (senão está tudo feito).
+      if (lane.name === stopAfterLane) {
+        const laterPending = lanes
+          .slice(lanes.indexOf(lane) + 1)
+          .some((later) => later.items.some((item) => !checkpoint[later.name].has(later.keyOf(item))));
+        if (laterPending) {
+          status = "paused";
+          stoppedAtLane = lane.name;
+        }
+        break;
+      }
+    }
+
+    await store.finishMigrationRun(runId, {
+      status: status === "completed" ? "completed" : "running",
+      counters: { ...plan.report.counters, checkpoint: serializeCheckpoint(checkpoint) },
+      checksum: plan.report.checksum,
+      notes: status === "completed"
+        ? "Importação concluída (fluxo resumível); nenhuma fonte de leitura foi alterada."
+        : stoppedAtLane
+          ? `Pausada após concluir a lane ${stoppedAtLane} (stop_after_lane) com ${batchesProcessed} lote(s). Retome com o mesmo runId.`
+          : `Pausada após ${batchesProcessed} lote(s) (--max-batches). Retome com o mesmo runId.`,
+    });
+  } catch (error) {
+    try {
+      await store.finishMigrationRun(runId, {
+        status: "failed",
+        counters: { ...plan.report.counters, checkpoint: serializeCheckpoint(checkpoint) },
+        checksum: plan.report.checksum,
+        notes: String(error.message || error).slice(0, 1000),
+      });
+    } catch {
+      // A falha original continua sendo a causa principal.
+    }
+    throw error;
+  }
+
+  return { status, checkpoint, batchesProcessed, stoppedAtLane, held: heldEntries, counters: plan.report.counters };
+}
+
+function addSummaryToCounters(counters, laneName, summary) {
+  if (!counters.shadowApplied[laneName]) counters.shadowApplied[laneName] = 0;
+  if (!counters.shadowStaleIgnored[laneName]) counters.shadowStaleIgnored[laneName] = 0;
+  counters.shadowApplied[laneName] += summary.applied;
+  counters.shadowStaleIgnored[laneName] += summary.staleIgnored;
+  if (summary.other > 0) {
+    throw new Error(`${laneName} requer reconciliação manual (${summary.other} resultado(s) fora de applied/stale_ignored)`);
+  }
+  return summary;
+}
+
+function parseCliArgs(argv) {
+  const flags = new Set();
+  const options = {};
+  for (const raw of argv) {
+    const eq = raw.indexOf("=");
+    if (raw.startsWith("--") && eq > 2) {
+      options[raw.slice(2, eq)] = raw.slice(eq + 1);
+    } else {
+      flags.add(raw);
+    }
+  }
+  return { flags, options };
+}
+
+function printResumableProgress({ phase, batchIndex, totalBatches, itemsInBatch, batchSummary }) {
+  console.log(
+    `[migrate/progress] fase=${phase} lote=${batchIndex + 1}/${totalBatches} itens=${itemsInBatch} `
+    + `applied=${batchSummary.applied} stale=${batchSummary.staleIgnored}`
+  );
+}
+
+async function main() {
+  const { flags, options } = parseCliArgs(process.argv.slice(2));
+  const allowedFlags = new Set(["--commit", "--commit-resumable", "--resume", "--help"]);
+  const allowedOptions = new Set(["run-id", "batch-size", "max-batches"]);
+  const unknownFlags = [...flags].filter((flag) => !allowedFlags.has(flag));
+  const unknownOptions = Object.keys(options).filter((key) => !allowedOptions.has(key));
+
+  if (flags.has("--help")) {
+    console.log(`Uso:
+  node scripts/migrate-redis-to-supabase.js                        # dry-run (somente leitura)
+  node scripts/migrate-redis-to-supabase.js --commit                # gravação explícita (fluxo original, sem checkpoint)
+  node scripts/migrate-redis-to-supabase.js --commit-resumable \\
+    [--batch-size=50] [--max-batches=N]                             # fluxo novo, com checkpoint por lote
+  node scripts/migrate-redis-to-supabase.js --resume --run-id=<id> \\
+    [--batch-size=50] [--max-batches=N]                             # retoma um run pausado/interrompido
+
+Para qualquer forma de --commit*, SUPABASE_CRM_ENABLED deve ser true e todos
+os guard rails devem estar zerados. --max-batches interrompe de forma segura
+(o run fica "running", pronto para --resume) — não é uma falha.`);
     return;
   }
-  if (unknownArgs.length) {
-    throw new Error(`Argumento(s) desconhecido(s): ${unknownArgs.join(", ")}`);
+  if (unknownFlags.length || unknownOptions.length) {
+    throw new Error(`Argumento(s) desconhecido(s): ${[...unknownFlags, ...unknownOptions].join(", ")}`);
   }
-  const commit = args.has("--commit");
+  if (flags.has("--resume") && !options["run-id"]) {
+    throw new Error("--resume exige --run-id=<id>.");
+  }
+  if (flags.has("--commit") && (flags.has("--commit-resumable") || flags.has("--resume"))) {
+    throw new Error("Use --commit OU --commit-resumable/--resume, não ambos.");
+  }
+
+  const commit = flags.has("--commit");
+  const commitResumable = flags.has("--commit-resumable");
+  const resume = flags.has("--resume");
+  const batchSize = options["batch-size"] ? Number(options["batch-size"]) : 50;
+  const maxBatches = options["max-batches"] ? Number(options["max-batches"]) : Infinity;
+  if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("--batch-size deve ser um inteiro positivo.");
+  if (options["max-batches"] && (!Number.isInteger(maxBatches) || maxBatches < 1)) {
+    throw new Error("--max-batches deve ser um inteiro positivo.");
+  }
+
   if (!process.env.REDIS_URL) {
     throw new Error("REDIS_URL não configurada. O dry-run precisa de acesso somente leitura ao Redis de origem.");
   }
@@ -729,10 +1083,38 @@ Para --commit, SUPABASE_CRM_ENABLED deve ser true e todos os guard rails devem e
   try {
     await redis.connect();
     const plan = await buildPlan(new RedisCrmStore(redis), {
-      commit,
+      commit: commit || commitResumable || resume,
       inspectR2Object: inspectMediaObject,
     });
-    if (commit) await commitPlan(plan);
+
+    if (commit) {
+      await commitPlan(plan);
+    } else if (commitResumable || resume) {
+      const store = new SupabaseCrmStore();
+      let runId = options["run-id"];
+      let checkpoint = createCheckpointState();
+
+      if (resume) {
+        const existingRun = await store.getMigrationRun(runId);
+        checkpoint = createCheckpointState(existingRun?.counters?.checkpoint);
+      } else {
+        runId = await store.startMigrationRun({
+          source: "redis:sartec:*",
+          counters: plan.report.counters,
+          checksum: plan.report.checksum,
+          notes: "Importação administrativa idempotente com checkpoint/resume (Gate D).",
+        });
+      }
+
+      const result = await commitPlanResumable(plan, {
+        store, runId, checkpoint, batchSize, maxBatches, onProgress: printResumableProgress,
+      });
+      console.log(`\n[migrate] run-id=${runId} status=${result.status} lotes_processados=${result.batchesProcessed}`);
+      if (result.status === "paused") {
+        console.log(`[migrate] Retome com: --resume --run-id=${runId} --batch-size=${batchSize}`);
+      }
+    }
+
     printReport(plan.report);
   } finally {
     try { await redis.quit(); } catch { redis.disconnect(); }

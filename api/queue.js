@@ -13,6 +13,7 @@
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
+import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 
 let redisClient = null;
 
@@ -231,6 +232,13 @@ async function handler(req, res) {
     const conversations = [];
 
     const now = Date.now();
+    const nowDate = new Date(now);
+    const reviewConfig = getReviewConfig();
+    const postSaleConfig = {
+      uiVisible: reviewConfig.uiVisible,
+      sendEnabled: !configBlockReason(reviewConfig),
+      cooldownDays: reviewConfig.cooldownDays,
+    };
 
     for (let i = 0; i < allKeys.length; i++) {
       if (!values[i]) continue;
@@ -246,7 +254,7 @@ async function handler(req, res) {
       //  • triagem_incompleta: ativa, sem handoff, parada há > 5min (o cron persiste a marcação);
       //  • em_triagem: triagem em andamento já com pedido do cliente — visível no Kanban.
       let finalStatus = status;
-      if (status === "ativo" && !session.handoffDone) {
+      if (status === "ativo" && !session.handoffDone && !session.outOfScopeOnly) {
         const lastAct = session.lastActivityAt
           ? new Date(session.lastActivityAt).getTime()
           : null;
@@ -319,6 +327,8 @@ async function handler(req, res) {
         lastTemplateDeliveryStatus: session.lastTemplateDeliveryStatus || null,
         lastTemplateStatusAt:       session.lastTemplateStatusAt       || null,
         lastTemplateError:          session.lastTemplateError          || null,
+        // Pós-venda manual — derivado do espelho na sessão (sem leitura extra no Redis)
+        postSale:                   postSaleConfig.uiVisible ? derivePostSaleView(session, { now: nowDate, config: reviewConfig }) : null,
         ...computeWindowInfo(session),
       });
     }
@@ -336,7 +346,7 @@ async function handler(req, res) {
       if (rawOrder) pipelineOrder = JSON.parse(rawOrder);
     } catch {}
 
-    return res.status(200).json({ conversations, pipelineOrder, sweepHealth: await readSweepHealth(redis, now) });
+    return res.status(200).json({ conversations, pipelineOrder, postSaleConfig, sweepHealth: await readSweepHealth(redis, now) });
   } catch (err) {
     console.error("[queue] ❌", err.message);
     return res.status(500).json({ error: "Erro ao carregar fila", detail: err.message });

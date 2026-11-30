@@ -1,6 +1,7 @@
 // Confiabilidade do cron do burst e da fila: envio fora do lock, órfãos,
 // turno vencido, concorrência (mensagem nova / humano / duas execuções),
 // heartbeat, marcação de triagem incompleta e GET /api/queue somente leitura.
+import { REPLY_TOPICS } from "../lib/agent/approved-replies.js";
 import { test, describe, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -68,7 +69,7 @@ describe("envio fora do lock (auto-deadlock do cron)", () => {
   test("a resposta do cron recebe o ID da Meta, sem 'Lock Timeout' nem 'Falha ao persistir ID Meta'", async () => {
     const phone = "+5512971000001";
     await startPf(phone, "dl");
-    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "Entregamos em SJC.", resumo: "dúvida de entrega" }));
+    anthropicSpy.setResponder(decide({ acao: "responder", topico: "entrega", resumo: "dúvida de entrega" }));
     await sendText(phone, "Como funciona a entrega?", { msgId: "dl_1" });
     await sleep(70);
 
@@ -82,7 +83,7 @@ describe("envio fora do lock (auto-deadlock do cron)", () => {
 
     const s = await getSession(phone);
     const reply = s.history.filter((m) => m.role === "assistant").pop();
-    assert.equal(reply.content, "Entregamos em SJC.");
+    assert.equal(reply.content, REPLY_TOPICS.entrega);
     assert.ok(reply.metaMessageId, "ID Meta vinculado à resposta certa");
     assert.ok(!logs.some((l) => /Lock Timeout|Falha ao persistir ID Meta|lock indisponível/i.test(l)), logs.join("\n"));
     assert.ok(elapsed < 2500, `o sweep não deve mais esperar 3 s por resposta (levou ${elapsed} ms)`);
@@ -94,7 +95,7 @@ describe("envio fora do lock (auto-deadlock do cron)", () => {
     anthropicSpy.setResponder((p) => {
       const last = p.messages.filter((m) => m.role === "user").pop();
       const text = typeof last.content === "string" ? last.content : "";
-      return anthropicSpy.toolDecision({ acao: "responder", mensagem: `resposta para: ${text}`.slice(0, 80), resumo: "x" });
+      return anthropicSpy.toolDecision({ acao: "responder", topico: /conversa A/.test(text) ? "entrega" : "pagamento", resumo: "x" });
     });
     await sendText(a, "pergunta da conversa A", { msgId: "ida_1" });
     await sendText(b, "pergunta da conversa B", { msgId: "idb_1" });
@@ -105,7 +106,7 @@ describe("envio fora do lock (auto-deadlock do cron)", () => {
     for (const phone of [a, b]) {
       const s = await getSession(phone);
       const reply = s.history.filter((m) => m.role === "assistant").pop();
-      assert.match(reply.content, phone === a ? /conversa A/ : /conversa B/);
+      assert.equal(reply.content, phone === a ? REPLY_TOPICS.entrega : REPLY_TOPICS.pagamento);
       assert.ok(reply.metaMessageId);
     }
     const ia = (await getSession(a)).history.filter((m) => m.role === "assistant").pop().metaMessageId;
@@ -191,7 +192,7 @@ describe("concorrência", () => {
         // e o cliente receberia a mensagem de erro.
         await sendText(phone, "e também uma borracha", { msgId: "cc_2" });
       }
-      return anthropicSpy.toolDecision({ acao: "responder", mensagem: `resposta ${n}`, resumo: "x" });
+      return anthropicSpy.toolDecision({ acao: "responder", topico: n === 1 ? "endereco" : "pagamento", resumo: "x" });
     });
 
     const w = collectOutbound();
@@ -204,10 +205,10 @@ describe("concorrência", () => {
     } finally { w.restore(); }
 
     assert.equal(w.sent.length, 1);
-    assert.equal(w.sent[0].text, "resposta 2");
+    assert.equal(w.sent[0].text, REPLY_TOPICS.pagamento);
     assert.ok(!w.sent.some((m) => /problema técnico/.test(m.text)), "o webhook não ficou bloqueado pelo cron");
     const s = await getSession(phone);
-    assert.equal(s.history.filter((m) => m.role === "assistant" && m.content === "resposta 2").length, 1);
+    assert.equal(s.history.filter((m) => m.role === "assistant" && m.content === REPLY_TOPICS.pagamento).length, 1);
   });
 
   test("atendente responde durante a chamada ao modelo: o bot não fala depois do humano", async () => {
@@ -218,33 +219,33 @@ describe("concorrência", () => {
     anthropicSpy.setResponder(async (p) => {
       if (!p.tools) return anthropicSpy.textResponse("{}");
       await callSend({ to: phone, message: "Oi! Sou a Larissa", attendantId: "larissa", attendantName: "Larissa" });
-      return anthropicSpy.toolDecision({ acao: "responder", mensagem: "resposta do bot", resumo: "x" });
+      return anthropicSpy.toolDecision({ acao: "responder", topico: "endereco", resumo: "x" });
     });
     const w = collectOutbound();
     try { await callBurstSweep(); } finally { w.restore(); }
     assert.deepEqual(w.sent.map((m) => m.text), ["Oi! Sou a Larissa"]);
     assert.equal(await getBurstRecord(rawClient, phone), null);
-    assert.equal((await getSession(phone)).history.filter((m) => m.content === "resposta do bot").length, 0);
+    assert.equal((await getSession(phone)).history.filter((m) => m.content === REPLY_TOPICS.endereco).length, 0);
   });
 
   test("duas execuções do cron ao mesmo tempo: uma única resposta (sem duplicar)", async () => {
     const phone = "+5512971000022";
     await startPf(phone, "cd");
-    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "Entregamos em SJC.", resumo: "x" }));
+    anthropicSpy.setResponder(decide({ acao: "responder", topico: "entrega", resumo: "x" }));
     await sendText(phone, "Como funciona a entrega?", { msgId: "cd_1" });
     await sleep(70);
     const w = collectOutbound();
     try { await Promise.all([callBurstSweep(), callBurstSweep()]); } finally { w.restore(); }
     assert.equal(w.sent.length, 1);
     const s = await getSession(phone);
-    assert.equal(s.history.filter((m) => m.content === "Entregamos em SJC.").length, 1);
+    assert.equal(s.history.filter((m) => m.content === REPLY_TOPICS.entrega).length, 1);
     assert.equal(await getBurstRecord(rawClient, phone), null);
   });
 
   test("gatilho determinístico durante o burst: o encaminhamento imediato vence e o cron não responde por cima", async () => {
     const phone = "+5512971000023";
     await startPf(phone, "ce");
-    anthropicSpy.setResponder(decide({ acao: "responder", mensagem: "resposta do cron", resumo: "x" }));
+    anthropicSpy.setResponder(decide({ acao: "responder", topico: "endereco", resumo: "x" }));
     await sendText(phone, "Preciso de canetas", { msgId: "ce_1" });   // entra no burst
     const urgent = await sendText(phone, "Quero falar com um atendente", { msgId: "ce_2" }); // imediato
     assert.equal(urgent.calls.filter((c) => String(c.url).includes("/messages")).length, 1);
