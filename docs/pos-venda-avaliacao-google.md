@@ -99,8 +99,8 @@ Fonte: documentação de códigos de erro do WhatsApp, atualizada em 24/11/2026.
 | Categoria | Códigos | Nova tentativa | Efeito no contato |
 |---|---|---|---|
 | `temporary` | 1, 2, 4, 130429, 131000, 131016, 131056, 131057, HTTP 429 | após 15 min (manual) | nenhum |
-| `configuration` | 0, 3, 10, 100, 190, 200–299, 131005, 131008, 131009, 131037, 131042, 131045, 133010, 135000 | após 60 min (manual), depois de corrigir | nenhum |
-| `template` | 132000, 132001, 132005, 132007, 132012, 132015, 132016 | após 60 min (manual), depois de corrigir | nenhum |
+| `configuration` | 0, 3, 10, 100, 190, 200–299, 131005, 131008, 131009, 131037, 131042, 131045, 133010, 135000 | imediata (manual), depois de corrigir a causa | nenhum |
+| `template` | 132000, 132001, 132005, 132007, 132012, 132015, 132016 | imediata (manual), depois de corrigir a causa | nenhum |
 | `meta_restriction` | **131049**, 131066, 131048, 131064, 368, 131031, 130497, 130472 | **nunca** | **bloqueia** pelo intervalo |
 | `recipient_refusal` | **131050**, 130403 | **nunca** | 131050 → autorização **revogada** (permanente) |
 | `recipient_unreachable` | 131026, 131021 | nunca nesta resolução | nenhum |
@@ -110,6 +110,8 @@ Fonte: documentação de códigos de erro do WhatsApp, atualizada em 24/11/2026.
 Sobre os dois códigos pedidos na revisão, segundo a documentação da Meta:
 - **131049:** a mensagem de marketing não foi entregue "para manter um engajamento saudável". A Meta diz que é possível tentar mais tarde, sem garantia de entrega, e **não impõe prazo**. O bloqueio do contato por 90 dias (o intervalo de `GOOGLE_REVIEW_COOLDOWN_DAYS`), sem nova tentativa automática ou manual, é uma **decisão de produto da Sartec**, aprovada em 30/11/2026 por ser conservadora com a qualidade do número. **Não é um prazo obrigatório da Meta.**
 - **131050:** o destinatário parou de receber marketing da empresa. A orientação da Meta é **não tentar de novo**.
+
+**Configuração e template** (ex.: `132001`, template inexistente no idioma): a Meta recusou e nada foi aceito, então a nova tentativa manual é liberada **na hora**, depois que a equipe corrige a causa (decisão de 30/11/2026). Registros antigos gravados com espera de 60 min também são liberados. O código exato da Meta aparece na seção de falha e no modal.
 
 A mesma classificação vale para falhas síncronas e para status `failed` em callbacks. Uma falha de entrega só libera o contato quando a categoria não bloqueia.
 
