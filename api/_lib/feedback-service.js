@@ -14,6 +14,7 @@
 // ============================================================
 
 import { randomUUID } from "node:crypto";
+import { persistFeedbackRecord } from "../../lib/crm-shadow-write/persist-session.js";
 
 // Retenção dos registros de feedback — usados futuramente para métricas e
 // relatórios históricos. Independente do TTL das sessões operacionais.
@@ -158,7 +159,7 @@ export async function createScheduledFeedback(redis, {
     scheduledAtISO: scheduledAt.toISOString(),
   });
 
-  await redis.set(feedbackKey(id), JSON.stringify(record), "EX", FEEDBACK_TTL_SECONDS);
+  await persistFeedbackRecord(redis, record, { ttl: FEEDBACK_TTL_SECONDS });
   await redis.zadd(FEEDBACK_DUE_ZSET_KEY, scheduledAt.getTime(), id);
 
   return record;
@@ -211,7 +212,7 @@ export async function ensureFeedbackForResolution(redis, {
       saleCompletedAtISO: saleDate.toISOString(),
       scheduledAtISO: new Date(Number(score)).toISOString(),
     });
-    await redis.set(key, JSON.stringify(record), "EX", FEEDBACK_TTL_SECONDS);
+    await persistFeedbackRecord(redis, record, { ttl: FEEDBACK_TTL_SECONDS });
     return { record, repaired: true };
   }
 

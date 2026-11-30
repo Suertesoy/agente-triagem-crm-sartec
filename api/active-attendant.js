@@ -7,7 +7,7 @@
 
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
-import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
+import { persistSession, persistSetting } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -64,7 +64,7 @@ async function handlePost(req, res) {
     try {
       const now  = new Date().toISOString();
       const data = { enabled, updatedAt: now, updatedBy: updatedBy || null };
-      await getRedis().set("sartec:settings:pjLunchMode", JSON.stringify(data));
+      await persistSetting(getRedis(), "pjLunchMode", data);
       console.log(`[active-attendant] 🍽️  pjLunchMode=${enabled} por ${updatedBy || "?"}`);
       return res.status(200).json({ success: true, ...data });
     } catch (err) {

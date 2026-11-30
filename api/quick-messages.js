@@ -17,6 +17,7 @@ import Redis from "ioredis";
 import crypto from "crypto";
 import { withRedisLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
+import { persistSetting } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
 
@@ -53,7 +54,7 @@ async function readList(redis) {
 }
 
 async function writeList(redis, list) {
-  await redis.set(KEY, JSON.stringify(list)); // sem EX — persiste até edição/exclusão manual
+  await persistSetting(redis, "quickMessages", list); // sem EX — persiste até edição/exclusão manual
 }
 
 function normalizeTitle(raw) {
