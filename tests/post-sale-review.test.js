@@ -447,34 +447,60 @@ describe("pós-venda — envio manual", () => {
     assert.equal((await queueEntry(phone)).postSale.state, "requested");
   });
 
-  test("14. erro de template (132001): falha classificada; nova tentativa só depois do prazo, não imediata", async () => {
+  test("14. erro de template (132001): falha classificada com o código exato; nova tentativa manual liberada na hora após a correção", async () => {
     const phone = "5512970000014";
     await resolveAttended(phone);
     const id = await resolutionIdOf(phone);
     const { result } = await withMeta(rejectMeta(132001), () => sendReview(phone));
     assert.equal(result.status, 502);
     assert.equal(result.body.failureCategory, "template");
+    assert.equal(result.body.metaCode, 132001, "código exato da Meta devolvido ao painel");
     assert.equal(result.body.retryable, true);
+    assert.equal(result.body.retryAt, null, "sem espera artificial");
     assert.match(result.body.error, /Template/);
     const rec = await record(id);
     assert.equal(rec.reviewRequest.state, "failed");
+    assert.equal(rec.reviewRequest.error.code, 132001);
+    assert.equal(rec.reviewRequest.retryAt, null);
     assert.equal(rec.googleInviteSentAt, null);
-    assert.equal((await getSession(phone)).history.some((m) => m.postSaleReview), false);
+    assert.equal((await getSession(phone)).history.some((m) => m.postSaleReview), false, "nada registrado como enviado");
     const q = await queueEntry(phone);
-    assert.equal(q.postSale.reason, "retry_later");
-    assert.equal(q.postSale.actionable, false, "não entra no filtro enquanto não pode tentar");
-    const immediate = await withMeta(acceptMeta(), () => sendReview(phone));
-    assert.equal(immediate.result.body.code, "retry_later");
-    assert.equal(immediate.metaCalls.length, 0);
-    // Prazo vencido (registro e espelho)
-    const past = ago(HOUR);
-    rec.reviewRequest.retryAt = past;
-    await rawClient.set(`${FEEDBACK_KEY_PREFIX}${id}`, JSON.stringify(rec));
-    await forceSetSession(phone, (s) => { s.postSaleFeedback.review.retryAt = past; });
-    assert.equal((await queueEntry(phone)).postSale.actionable, true);
+    assert.deepEqual([q.postSale.state, q.postSale.errorCode, q.postSale.reason, q.postSale.actionable, q.postSale.canSend], ["failed", 132001, null, true, true]);
+    // Causa corrigida na Meta → o atendente tenta de novo na hora.
     const retry = await withMeta(acceptMeta("wamid_retry"), () => sendReview(phone));
     assert.equal(retry.result.body.state, "requested");
+    assert.equal(retry.metaCalls.length, 1);
     assert.equal((await record(id)).reviewRequest.attemptCount, 2);
+    // Prevenção de duplicidade intacta: aceito uma vez, não há novo envio.
+    const dup = await withMeta(acceptMeta(), () => sendReview(phone));
+    assert.equal(dup.result.body.code, "already_requested");
+    assert.equal(dup.metaCalls.length, 0);
+  });
+
+  test("14b. registro antigo de 132001 gravado com espera de 60 min é liberado na hora; falha temporária mantém 15 min", async () => {
+    const legacy = "5512970000141";
+    await resolveAttended(legacy);
+    const id = await resolutionIdOf(legacy);
+    await withMeta(rejectMeta(132001), () => sendReview(legacy));
+    // Simula o registro criado pela versão anterior (retryAt = +60 min).
+    const future = new Date(Date.now() + HOUR).toISOString();
+    const rec = await record(id);
+    rec.reviewRequest.retryAt = future;
+    await rawClient.set(`${FEEDBACK_KEY_PREFIX}${id}`, JSON.stringify(rec));
+    await forceSetSession(legacy, (s) => { s.postSaleFeedback.review.retryAt = future; });
+    assert.equal((await queueEntry(legacy)).postSale.actionable, true);
+    const ok = await withMeta(acceptMeta("wamid_legacy"), () => sendReview(legacy));
+    assert.equal(ok.result.body.state, "requested");
+
+    const temp = "5512970000142";
+    await resolveAttended(temp);
+    const t = await withMeta(rejectMeta(130429, 429), () => sendReview(temp));
+    assert.equal(t.result.body.failureCategory, "temporary");
+    assert.ok(t.result.body.retryAt, "temporária continua com espera");
+    assert.equal((await queueEntry(temp)).postSale.reason, "retry_later");
+    const blocked = await withMeta(acceptMeta(), () => sendReview(temp));
+    assert.equal(blocked.result.body.code, "retry_later");
+    assert.equal(blocked.metaCalls.length, 0);
   });
 
   test("R3. restrição da Meta (131049): sem nova tentativa e contato bloqueado (nenhuma liberação automática)", async () => {

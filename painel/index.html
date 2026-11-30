@@ -8397,7 +8397,8 @@ function renderPostSaleBar(prefix, data) {
         const later = v.reason === "retry_later" && v.retryAt
           ? ` Nova tentativa a partir de ${esc(psFmtDate(v.retryAt))}.` : "";
         const never = v.reason === "no_retry" ? " Não é possível tentar novamente para este atendimento." : "";
-        html = icon("alert") + `<div class="ps-bar-text">${title}A solicitação de avaliação não foi enviada: ${esc(v.error || "erro desconhecido")}${later}${never}</div>` +
+        const metaCode = v.errorCode != null ? ` (código Meta ${esc(String(v.errorCode))})` : "";
+        html = icon("alert") + `<div class="ps-bar-text">${title}A solicitação de avaliação não foi enviada: ${esc(v.error || "erro desconhecido")}${metaCode}${later}${never}</div>` +
           (v.actionable ? `<div class="ps-bar-actions">${dismissLink}${requestBtn("Tentar novamente")}</div>` : "");
         break;
       }
@@ -8575,9 +8576,12 @@ async function confirmPostSaleSend() {
     // Nunca há nova tentativa imediata: a classificação do servidor diz se e
     // quando ela será permitida (mostrada na seção do chat após a atualização).
     if (errEl && r.data.state === "failed") {
-      errEl.textContent += r.data.retryable && r.data.retryAt
-        ? ` Nova tentativa a partir de ${psFmtDate(r.data.retryAt)}.`
-        : " Não é possível tentar novamente para este atendimento.";
+      if (r.data.metaCode != null) errEl.textContent += ` (código Meta ${r.data.metaCode})`;
+      errEl.textContent += !r.data.retryable
+        ? " Não é possível tentar novamente para este atendimento."
+        : r.data.retryAt
+          ? ` Nova tentativa a partir de ${psFmtDate(r.data.retryAt)}.`
+          : " Depois de corrigida a causa, tente novamente pela seção Pós-venda.";
     }
     sendBtn.disabled = true;
   }
