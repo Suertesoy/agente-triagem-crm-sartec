@@ -1255,8 +1255,6 @@
     .ps-modal-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; flex-wrap:wrap; }
     .ps-modal-actions .ps-btn { padding:9px 14px; font-size:.82rem; }
     .ps-dismiss-list { display:flex; flex-direction:column; gap:6px; margin:10px 0 4px; }
-    .ps-consent { margin:8px 0; font-size:.78rem; color:var(--text-secondary); }
-    .ps-consent summary { cursor:pointer; font-weight:700; color:var(--brand-navy); }
     .ps-consent-note { width:100%; box-sizing:border-box; min-height:54px; margin:6px 0; border:1px solid var(--border); border-radius:8px; padding:7px 9px; font:inherit; font-size:.78rem; resize:vertical; }
     .ps-consent-confirm { display:flex; gap:8px; align-items:flex-start; font-size:.78rem; color:var(--text-primary); }
     .ps-dismiss-list label { display:flex; gap:8px; align-items:flex-start; font-size:.8rem; color:var(--text-primary); cursor:pointer; }
@@ -8391,7 +8389,6 @@ function renderPostSaleBar(prefix, data) {
       case "pending":
         cls = "ps-bar-pending";
         html = icon("star") + `<div class="ps-bar-text">${title}Este atendimento está disponível para uma solicitação de avaliação no Google.` +
-          (v.reason === "consent_missing" ? " Registre a autorização do cliente antes de enviar." : "") +
           `</div><div class="ps-bar-actions">${dismissLink}${requestBtn("Solicitar avaliação")}</div>`;
         break;
       case "failed": {
@@ -8518,33 +8515,22 @@ async function openPostSaleModal(prefix) {
   if (pref.reviewOptOut) contactMsg = psBlockText("opt_out");
   else if (pref.consent === "revoked") contactMsg = psBlockText("marketing_revoked");
   else if (block.reason) contactMsg = psBlockText(block.reason, block.until);
-  const consentMissing = !contactMsg && pref.consent !== "granted";
-  const viewBlocked = !view.canSend && !sendBlocked && !contactMsg && !consentMissing;
-  const disabled = !!sendBlocked || !!contactMsg || consentMissing || viewBlocked;
-  const sources = r.data.consentSources || {};
-  const consentHtml = consentMissing ? `
-    <div class="ps-modal-warn"><strong>Autorização não registrada.</strong> O pedido de avaliação só pode ser enviado a quem autorizou receber pedidos de avaliação e mensagens de pós-venda da Sartec Papelaria. Ter sido atendido não é autorização. Não é preciso aceite de campanhas promocionais.</div>
-    <details class="ps-consent"><summary>Registrar autorização dada pelo cliente</summary>
-      <div class="ps-dismiss-list">${Object.entries(sources).map(([k, l]) => `<label><input type="radio" name="ps-consent-source" value="${esc(k)}"> ${esc(l)}</label>`).join("")}</div>
-      <textarea id="ps-consent-note" class="ps-consent-note" maxlength="280" placeholder="Evidência (ex.: mensagem do cliente em 28/11 às 14h: &quot;pode mandar o link para eu avaliar&quot;)"></textarea>
-      <label class="ps-consent-confirm"><input type="checkbox" id="ps-consent-confirm"> Confirmo que o próprio cliente autorizou receber pedidos de avaliação e mensagens de pós-venda da Sartec Papelaria pelo WhatsApp.</label>
-      <div class="ps-modal-actions"><button type="button" class="ps-btn ps-btn-ghost" onclick="confirmPostSaleConsent()">Registrar autorização</button></div>
-    </details>` : (pref.consent === "granted" ? `<p class="ps-modal-meta">Autorização para avaliação e pós-venda registrada${pref.consentAt ? " em " + esc(psFmtDate(pref.consentAt)) : ""}.</p>` : "");
+  const viewBlocked = !view.canSend && !sendBlocked && !contactMsg;
+  const disabled = !!sendBlocked || !!contactMsg || viewBlocked;
 
+  // Fluxo definitivo: título, cliente, prévia, aviso curto e botões. Avisos de
+  // bloqueio (envio desligado, recusa, intervalo, falha) só aparecem quando se aplicam.
   psShowModal(`
     <h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}Solicitar avaliação no Google</h3>
     <p class="ps-modal-sub">Cliente: <strong>${esc(p.clientName || ctx.clientName || "—")}</strong></p>
     <div class="ps-preview">
       <div class="ps-preview-bubble">${esc(p.text || "")}<div class="ps-preview-btn">${PS_ICONS.link}${esc(p.buttonText || "")}</div></div>
-      <div class="ps-preview-url">O botão abre: ${p.buttonUrl ? esc(p.buttonUrl) : "<em>link não configurado</em>"}</div>
     </div>
-    <p class="ps-modal-note">O envio <strong>não reabre o atendimento</strong> nem move o card no Kanban. A confirmação da Meta indica que a mensagem foi aceita — não que o cliente avaliou.</p>
+    <p class="ps-modal-note">O atendimento continuará resolvido.</p>
     ${blockedMsg ? `<div class="ps-modal-warn">${esc(blockedMsg)}</div>` : ""}
     ${contactMsg ? `<div class="ps-modal-warn">${esc(contactMsg)}</div>` : ""}
-    ${consentHtml}
     ${viewBlocked ? `<div class="ps-modal-warn">Este atendimento não está disponível para envio no momento${view.reason === "retry_later" && view.retryAt ? ` (nova tentativa a partir de ${esc(psFmtDate(view.retryAt))})` : ""}.</div>` : ""}
     <div class="ps-modal-err" id="ps-modal-err" hidden></div>
-    <div class="ps-modal-meta">Template ${esc(p.templateName || "")} · ${esc(p.languageCode || "")}</div>
     <div class="ps-modal-actions">
       <button type="button" class="ps-btn ps-btn-ghost" id="ps-cancel-btn" onclick="closePostSaleModal()">Cancelar</button>
       <button type="button" class="ps-btn" id="ps-send-btn" onclick="confirmPostSaleSend()" ${disabled ? "disabled" : ""}>Enviar template</button>
@@ -8634,32 +8620,6 @@ async function confirmPostSaleDismiss() {
   if (r.ok) { closePostSaleModal(); showToast("Pós-venda dispensado", "t-ok"); psRefreshAfter(prefix); return; }
   if (errEl) { errEl.textContent = r.data.error || "Não foi possível dispensar."; errEl.hidden = false; }
   if (btn) { btn.disabled = false; btn.textContent = "Dispensar"; }
-}
-
-// Autorização do cliente para pedidos de avaliação e mensagens de pós-venda
-// (registrada com origem e evidência). Não cobre campanhas promocionais.
-async function confirmPostSaleConsent() {
-  const prefix = _psModalPrefix;
-  const ctx = prefix && _psCtx[prefix];
-  if (!ctx || _psBusy) return;
-  const errEl = document.getElementById("ps-modal-err");
-  const source = document.querySelector('input[name="ps-consent-source"]:checked')?.value;
-  const note = document.getElementById("ps-consent-note")?.value || "";
-  const confirmed = document.getElementById("ps-consent-confirm")?.checked === true;
-  if (!source || !confirmed) {
-    if (errEl) { errEl.textContent = "Escolha a origem da autorização e confirme que foi o próprio cliente."; errEl.hidden = false; }
-    return;
-  }
-  _psBusy = true;
-  let r;
-  try {
-    r = await psPost({ action: "preference", phone: ctx.phone, change: "consent_granted", source, note, confirmed: true, attendantName: getCurrentAttendant()?.name || null });
-  } catch { r = { ok: false, data: { error: "Falha de conexão." } }; }
-  _psBusy = false;
-  if (!r.ok) { if (errEl) { errEl.textContent = r.data.error || "Não foi possível registrar."; errEl.hidden = false; } return; }
-  showToast("Autorização registrada", "t-ok");
-  psRefreshAfter(prefix);
-  openPostSaleModal(prefix); // recarrega a prévia já com a autorização
 }
 
 // Mudança de preferência manifestada pelo próprio cliente (fora do envio).

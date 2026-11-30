@@ -276,35 +276,46 @@ describe("pós-venda — elegibilidade na resolução", () => {
 // ── Autorização e preferência do contato (R2) ──────────────────────────────
 
 describe("pós-venda — autorização de marketing e preferência do contato (R2)", () => {
-  test("R2. sem autorização registrada: atendimento não é tratado como consentimento", async () => {
+  test("R2. sem autorização registrada: envio manual permitido (responsabilidade do atendente), sem criar consentimento fictício", async () => {
     const phone = "5512970000201";
     await resolveAttended(phone, { consent: false });
-    await makeDue(phone);
     const q = await queueEntry(phone);
-    assert.equal(q.postSale.state, "pending");
-    assert.equal(q.postSale.canSend, false);
-    assert.equal(q.postSale.reason, "consent_missing");
-    const { result, metaCalls } = await withMeta(acceptMeta(), () => sendReview(phone));
-    assert.equal(result.status, 409);
-    assert.equal(result.body.code, "consent_missing");
-    assert.equal(metaCalls.length, 0);
-  });
-
-  test("R2. contato histórico não tem autorização presumida; autorização específica de avaliação/pós-venda basta para enviar", async () => {
-    const phone = "5512970000209";
-    // Contato antigo, já atendido em ciclos anteriores, sem nenhum registro de preferência.
-    await resolveAttended(phone, { consent: false });
-    await makeDue(phone);
-    assert.equal(await rawClient.get(reviewPreferenceKey(phone)), null, "nada é criado para contatos históricos");
-    assert.equal((await queueEntry(phone)).postSale.reason, "consent_missing");
-    // Autorização apenas para avaliação/pós-venda (sem aceite de campanhas promocionais).
-    await grantConsent(phone);
-    const p = await pref(phone);
-    assert.equal(p.marketingConsent.scope, "review_post_sale");
-    assert.equal(p.promotionalConsent, undefined, "nenhum aceite promocional é exigido nem criado");
-    const { result, metaCalls } = await withMeta(acceptMeta(), () => sendReview(phone));
+    assert.deepEqual([q.postSale.state, q.postSale.canSend, q.postSale.reason, q.postSale.actionable], ["pending", true, null, true]);
+    const { result, metaCalls } = await withMeta(acceptMeta("wamid_r2"), () => sendReview(phone, "Ana"));
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.equal(metaCalls.length, 1);
+    // O clique NÃO vira prova de autorização: nenhum registro de preferência/consentimento é criado.
+    assert.equal(await rawClient.get(reviewPreferenceKey(phone)), null);
+    // Auditoria do envio preservada: atendente, sessão (ator), contato, resolução e horário.
+    const id = await resolutionIdOf(phone);
+    const rr = (await record(id)).reviewRequest;
+    assert.equal(rr.sentByName, "Ana");
+    assert.equal(rr.sentByActor.kind, "panel");
+    assert.ok(rr.sentByActor.sessionRef, "sessão do painel");
+    assert.ok(rr.attemptAt && rr.requestedAt, "horários");
+    assert.equal(rr.consentSource, null, "nada é presumido");
+    assert.equal((await record(id)).phone, phone, "contato");
+    assert.equal((await guard(phone)).lastAttempt.resolutionId, id, "resolução");
+  });
+
+  test("R2. registros de autorização existentes são preservados e continuam válidos; recusa explícita (revogação) segue bloqueando", async () => {
+    const phone = "5512970000209";
+    await resolveAttended(phone); // autorização já registrada antes da mudança
+    const before = await pref(phone);
+    assert.equal(before.marketingConsent.status, "granted");
+    const { result } = await withMeta(acceptMeta("wamid_r2b"), () => sendReview(phone));
+    assert.equal(result.status, 200);
+    const after = await pref(phone);
+    assert.deepEqual(after.marketingConsent, before.marketingConsent, "registro existente intacto");
+    assert.equal((await record(await resolutionIdOf(phone))).reviewRequest.consentSource, "whatsapp_conversation");
+
+    const revoked = "5512970000210";
+    await resolveAttended(revoked, { consent: false });
+    await callPostSale({ action: "preference", phone: revoked, change: "consent_revoked", note: "Cliente pediu para não receber", confirmed: true, attendantName: "Ana" });
+    assert.equal((await queueEntry(revoked)).postSale.reason, "marketing_revoked");
+    const blocked = await withMeta(acceptMeta(), () => sendReview(revoked));
+    assert.equal(blocked.result.body.code, "marketing_revoked");
+    assert.equal(blocked.metaCalls.length, 0);
   });
 
   test("R2. registrar autorização exige confirmação, origem válida e evidência; fica auditada", async () => {
@@ -958,23 +969,29 @@ describe("pós-venda — disponível imediatamente após resolver", () => {
     assert.equal(metaCalls.length, 1);
   });
 
-  test("I2. sem autorização: a oportunidade aparece (card, filtro, conversa, prévia) mas o envio fica bloqueado", async () => {
+  test("I2. sem autorização registrada: oportunidade visível e envio manual liberado, sem etapa de autorização no modal", async () => {
     const phone = "5512970000902";
     await resolveAttended(phone, { consent: false });
     const v = (await queueEntry(phone)).postSale;
-    assert.deepEqual([v.state, v.actionable, v.canSend, v.reason], ["pending", true, false, "consent_missing"]);
-    assert.equal((await conversationView(phone)).reason, "consent_missing");
+    assert.deepEqual([v.state, v.actionable, v.canSend, v.reason], ["pending", true, true, null]);
+    assert.equal((await conversationView(phone)).canSend, true);
     const preview = await callPostSale({ action: "preview", phone, resolutionId: await resolutionIdOf(phone) });
     assert.equal(preview.status, 200);
-    assert.equal(preview.body.contactPreference.consent, "none");
-    assert.ok(preview.body.consentSources.whatsapp_conversation, "registro de autorização disponível");
+    assert.equal(preview.body.sendBlockedReason, null);
     const { result, metaCalls } = await withMeta(acceptMeta(), () => sendReview(phone));
-    assert.equal(result.status, 409);
-    assert.equal(result.body.code, "consent_missing");
-    assert.equal(metaCalls.length, 0);
-    // Registrada a autorização dada pelo cliente, o envio é liberado sem nova resolução.
-    await grantConsent(phone);
-    assert.equal((await queueEntry(phone)).postSale.canSend, true);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(metaCalls.length, 1);
+    // Modal: só título, cliente, prévia, aviso curto e botões — sem formulário/aviso de autorização.
+    const html = readFileSync(path.join(REPO, "painel", "index.html"), "utf8");
+    const modal = html.match(/async function openPostSaleModal\(prefix\) \{[\s\S]*?\r?\n\}\r?\n/)[0];
+    for (const gone of ["Autorização não registrada", "Registrar autorização", "ps-consent", "consentMissing", "Evidência", "Confirmo que o próprio cliente", "consentSources"]) {
+      assert.ok(!modal.includes(gone), `modal não deve conter: ${gone}`);
+    }
+    for (const kept of ["Solicitar avaliação no Google", "Cliente:", "ps-preview-bubble", "O atendimento continuará resolvido.", ">Cancelar<", ">Enviar template<"]) {
+      assert.ok(modal.includes(kept), `modal deve conter: ${kept}`);
+    }
+    assert.ok(!html.includes("confirmPostSaleConsent"), "formulário de autorização removido");
+    assert.ok(!html.includes("Registre a autorização do cliente antes de enviar"));
   });
 
   test("I3. sem intervenção humana no ciclo continua inelegível (inclui cliente recorrente encaminhado pelo agente)", async () => {
