@@ -405,7 +405,8 @@ export async function setPjLunchMode(enabled) {
 export const EXPECTED_CATALOG_REPLY =
   "Recebemos sua solicitação de orçamento pelo site. Vou encaminhar sua lista diretamente para a equipe responsável.";
 export const EXPECTED_LUNCH_REPLY =
-  "Olá! Estou em horário de almoço agora, assim que retornar atendo a sua solicitação.";
+  "Nossa equipe de atendimento por este canal está em horário de almoço, mas a papelaria continua funcionando normalmente.\n\n" +
+  "Caso precise de atendimento imediato, você pode ligar para o nosso balcão pelo telefone (12) 3934-1666.";
 export const POST_HANDOFF_DEFAULT_REPLY = "Nossa equipe já está ciente e vai te atender em breve 🤝";
 
 export const PF_CATALOG_MSG = (list = "2x Caderno universitário 10 matérias\n1x Estojo escolar") =>

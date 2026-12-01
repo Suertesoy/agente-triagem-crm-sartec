@@ -1051,10 +1051,6 @@ const PJ_HANDOFF_MSG =
   "Se quiser agilizar, pode mandar seu pedido por texto, foto, áudio ou arquivo com os itens que precisa para orçamento.\n\n" +
   "Se tiver o CNPJ em mãos, pode enviar também para anexarmos ao atendimento — é opcional.";
 
-const PJ_LUNCH_HANDOFF_MSG =
-  "Perfeito, registrei as informações. Vou passar para nossa equipe responsável por empresas. " +
-  "No momento esse setor está em horário de almoço, mas sua solicitação será respondida assim que o setor retornar.";
-
 const PF_GREETING_MSG =
   "Perfeito! Me conte o que você precisa. Pode mandar texto, fotos, áudio ou arquivo — vou reunir as informações para te ajudar.";
 
@@ -1072,18 +1068,24 @@ async function handlePjInstantHandoff(session, phone) {
     session.clientType = "pj";
     if (!session.demandType) session.demandType = "cotacao_pj";
     await commitHandoff(phone, session, { reason: "pj", trigger: "pj_instant", noMessage: true });
+    // Almoço PJ: o aviso operacional fixo substitui a mensagem da IA (sem chamada ao modelo).
+    const _lunchNotice = await sendPjLunchNoticeIfDue(phone, session);
+    if (_lunchNotice) return _lunchNotice;
     return runConversationalTurnV2(phone, session, {
       events: ["o cliente se identificou como Pessoa jurídica e o sistema encaminhou para a equipe de empresas"],
     });
   }
-  let msg = PJ_HANDOFF_MSG;
-  try {
-    const _lunch = await getPjLunchMode();
-    if (_lunch.enabled) msg = PJ_LUNCH_HANDOFF_MSG;
-  } catch { /* falha silenciosa — usa mensagem padrão */ }
-
   session.clientType = "pj";
   if (!session.demandType) session.demandType = "cotacao_pj";
+
+  let _lunchPeriod = null;
+  try { _lunchPeriod = await pjLunchNoticePeriod(session); } catch { /* usa a mensagem padrão */ }
+  if (_lunchPeriod) {
+    await commitHandoff(phone, session, { reason: "pj", trigger: "pj_instant", noMessage: true, silentAfter: true });
+    console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=true`);
+    return sendPjLunchNoticeIfDue(phone, session);
+  }
+  const msg = PJ_HANDOFF_MSG;
 
   // postHandoffReplySent=true: silêncio total — nem a janela operacional de 5min se aplica a PJ.
   // O estado é gravado e verificado ANTES de a mensagem poder sair.
@@ -1093,7 +1095,7 @@ async function handlePjInstantHandoff(session, phone) {
     replyText: msg,
     silentAfter: true,
   });
-  console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=${msg === PJ_LUNCH_HANDOFF_MSG}`);
+  console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=false`);
   return reply;
 }
 
@@ -1491,6 +1493,8 @@ async function handleResolvedReturn(phone, session, { text = "", hasMedia = fals
     if (isConversationalV2Enabled()) {
       // V2: a garantia continua (encaminhamento gravado antes); a mensagem é da IA, com o contexto do retorno.
       await commitHandoff(phone, session, { reason, priority: trigger?.priority || "normal", trigger: "return_after_resolve", noMessage: true });
+      const _lunchNotice = await sendPjLunchNoticeIfDue(phone, session);
+      if (_lunchNotice) return _lunchNotice;
       return runConversationalTurnV2(phone, session, {
         events: [`o cliente voltou depois de um atendimento resolvido e o sistema reabriu e encaminhou para a equipe (motivo: ${reason})`],
       });
@@ -1519,6 +1523,53 @@ async function getPjLunchMode() {
   } catch {
     return { enabled: false };
   }
+}
+
+// Aviso operacional do Almoço PJ: texto fixo, sem IA. Não menciona empresas/PJ
+// (a conversa pode ser de uma pessoa física transferida para o painel PJ).
+const PJ_LUNCH_NOTICE =
+  "Nossa equipe de atendimento por este canal está em horário de almoço, mas a papelaria continua funcionando normalmente.\n\n" +
+  "Caso precise de atendimento imediato, você pode ligar para o nosso balcão pelo telefone (12) 3934-1666.";
+
+/**
+ * Período de almoço ainda sem aviso para esta conversa, ou null.
+ * O critério é o PAINEL atual (session.clientType, o mesmo campo que o toggle
+ * PF/PJ grava), em qualquer etapa e com ou sem posse humana. O período é o
+ * updatedAt da ativação: um novo almoço permite um novo aviso.
+ */
+async function pjLunchNoticePeriod(session) {
+  if (session.clientType !== "pj" || session.status === "resolvido") return null;
+  const lunch = await getPjLunchMode();
+  if (!lunch.enabled) return null;
+  const period = lunch.updatedAt || "ativo";
+  return session.pjLunchAutoReplySentFor === period ? null : period;
+}
+
+/**
+ * Envia (no máximo uma vez por período e por conversa) o aviso de almoço.
+ * Chamar SOB o lock da sessão, com a mensagem do cliente já no histórico: o
+ * lock serializa mensagens simultâneas e a marca é gravada antes do envio.
+ * Não altera posse, perfil, classificação, etapa nem cor.
+ */
+async function sendPjLunchNoticeIfDue(phone, session) {
+  let period = null;
+  try { period = await pjLunchNoticePeriod(session); } catch { /* sem leitura: sem aviso */ }
+  if (!period) return null;
+  const replyRef = addMessage(session, "assistant", PJ_LUNCH_NOTICE, { pjLunchAutoReply: true, noHandoffDetect: true });
+  session.pjLunchAutoReplySentFor = period;
+  session.pjLunchAutoReplySentAt  = new Date().toISOString();
+  await saveSession(phone, session);
+  console.log(`[PJ lunch] 🍽️ aviso de almoço enviado ${phoneRef(phone)}`);
+  return outgoingReply(PJ_LUNCH_NOTICE, replyRef);
+}
+
+/** Painel PJ em almoço e o aviso já saiu neste período (a conversa fica em silêncio). */
+async function pjLunchAlreadyNotified(session) {
+  if (session.clientType !== "pj" || !session.pjLunchAutoReplySentFor) return false;
+  try {
+    const lunch = await getPjLunchMode();
+    return Boolean(lunch.enabled) && session.pjLunchAutoReplySentFor === (lunch.updatedAt || "ativo");
+  } catch { return false; }
 }
 
 // ============================================================
@@ -2175,7 +2226,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
           { type: "text", text: userText || "O cliente enviou esta mídia." },
         ]
       : (userText || "");
-    return handleTemplateResumeReply(session, phone, _resumeContent, meta, _now);
+    return (await handleTemplateResumeReply(session, phone, _resumeContent, meta, _now)) ?? sendPjLunchNoticeIfDue(phone, session);
   }
 
   // ── Retorno pós-resolução ──────────────────────────────────────────────────
@@ -2192,7 +2243,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
       text: userText || "", hasMedia: Boolean(mediaPayload), meta, now: _now,
       mode: _resolvedMode, userContent: _returnContent,
     });
-    if (_returnResult !== CONTINUE_NORMAL_FLOW) return _returnResult;
+    if (_returnResult !== CONTINUE_NORMAL_FLOW) return _returnResult ?? sendPjLunchNoticeIfDue(phone, session);
     session.lastUserMessageAt = _now.toISOString();
     session.windowExpiresAt   = new Date(_now.getTime() + 24 * 60 * 60 * 1000).toISOString();
   }
@@ -2266,6 +2317,23 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   if (_classifyResult !== DEFER_TO_NORMAL_FLOW) return _classifyResult;
   // ──────────────────────────────────────────────────────────────────────────
 
+  // ── Almoço PJ — aviso operacional (sem IA), antes de qualquer resposta automática ──
+  // Conversa no painel PJ: avisa uma vez por período; depois do aviso, a conversa já
+  // encaminhada fica em silêncio até o fim do almoço (sem resposta concorrente).
+  if (session.clientType === "pj") {
+    let _lunchDue = null;
+    try { _lunchDue = await pjLunchNoticePeriod(session); } catch { /* segue o fluxo normal */ }
+    if (_lunchDue || (session.handoffDone && await pjLunchAlreadyNotified(session))) {
+      const _lunchContent = (meta.mediaData || meta.mediaStorageKey) ? textToCheck : (textToCheck || "[mensagem]");
+      raisePriorityIfUrgent(session, textToCheck);
+      addMessage(session, "user", _lunchContent, meta);
+      const _notice = await sendPjLunchNoticeIfDue(phone, session);
+      if (_notice) return _notice;
+      await saveSession(phone, session);
+      return null;
+    }
+  }
+
   const decision = shouldRespond(session, textToCheck);
 
   if (decision === "post_handoff_default") {
@@ -2284,26 +2352,6 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
     const _silContent = (meta.mediaData || meta.mediaStorageKey) ? textToCheck : (textToCheck || "[mensagem]");
     raisePriorityIfUrgent(session, textToCheck);
     addMessage(session, "user", _silContent, meta);
-
-    // PJ Almoço — auto-resposta única para PJ já triado em silêncio pós-handoff
-    if (!isConversationalV2Enabled() && session.clientType === "pj" && session.status !== "resolvido") {
-      try {
-        const _lunchSt = await getPjLunchMode();
-        if (_lunchSt.enabled && session.pjLunchAutoReplySentFor !== _lunchSt.updatedAt) {
-          const _lunchMsg = "Olá! Estou em horário de almoço agora, assim que retornar atendo a sua solicitação.";
-          const replyRef = addMessage(session, "assistant", _lunchMsg, { pjLunchAutoReply: true });
-          session.pjLunchAutoReplySentFor = _lunchSt.updatedAt;
-          session.pjLunchAutoReplySentAt  = new Date().toISOString();
-          await saveSession(phone, session);
-          // Não enviar aqui — retornar o texto e deixar handleIncomingMessage
-          // fazer o único envio (mesma convenção de todo o resto de chatWithAgent).
-          return outgoingReply(_lunchMsg, replyRef);
-        }
-      } catch (_lunchErr) {
-        // Falha ao gravar a auto-resposta de almoço: não envia (estado não gravado).
-        console.error(`[PJ lunch] ❌ ${_lunchErr.message}`);
-      }
-    }
 
     // V2: atendente conduzindo → sem resposta, mas o briefing incorpora o que o cliente disse.
     await refreshBriefingSilentV2(phone, session);
@@ -2522,7 +2570,7 @@ async function applyAgentDecision(phone, session, outcome, { effectiveText = "",
     if (isPJ) {
       let lunch = false;
       try { lunch = Boolean((await getPjLunchMode()).enabled); } catch { /* usa padrão */ }
-      replyText = lunch ? PJ_LUNCH_HANDOFF_MSG : PJ_HANDOFF_MSG;
+      replyText = lunch ? PJ_LUNCH_NOTICE : PJ_HANDOFF_MSG;
     }
     delete session.outOfScopeOnly;
     const reply = await commitHandoff(phone, session, {
@@ -3465,7 +3513,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
               // ── Template de retomada (áudio) — prioridade máxima, ANTES de qualquer lógica de ciclo ──
               if (session.templateWaitingReply && session.lastTemplateType === "attendance_resume") {
-                return handleTemplateResumeReply(session, from, "[áudio]", _audioMeta, _audioNow);
+                return (await handleTemplateResumeReply(session, from, "[áudio]", _audioMeta, _audioNow)) ?? sendPjLunchNoticeIfDue(from, session);
               }
 
               // ── Retorno pós-resolução (áudio) ──────────────────────────────────────
@@ -3475,7 +3523,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
                   text: _audioTranscription || "", hasMedia: false, meta: _audioMeta, now: _audioNow,
                   mode: _audioResolved, userContent: "[áudio]",
                 });
-                if (_audioReturn !== CONTINUE_NORMAL_FLOW) return _audioReturn;
+                if (_audioReturn !== CONTINUE_NORMAL_FLOW) return _audioReturn ?? sendPjLunchNoticeIfDue(from, session);
                 session.lastUserMessageAt = _audioNow.toISOString();
                 session.windowExpiresAt   = new Date(_audioNow.getTime() + 24 * 60 * 60 * 1000).toISOString();
               }
@@ -3505,22 +3553,9 @@ async function handleIncomingMessage(req, res, body = req.body) {
               if (session.handoffDone) {
                 addMessage(session, "user", "[áudio]", _audioMeta);
 
-                // PJ Almoço — auto-resposta única para PJ já triado
-                if (!isConversationalV2Enabled() && session.clientType === "pj" && session.status !== "resolvido") {
-                  try {
-                    const _audioLunch = await getPjLunchMode();
-                    if (_audioLunch.enabled && session.pjLunchAutoReplySentFor !== _audioLunch.updatedAt) {
-                      const _lunchMsg = "Olá! Estou em horário de almoço agora, assim que retornar atendo a sua solicitação.";
-                      const replyRef = addMessage(session, "assistant", _lunchMsg, { pjLunchAutoReply: true });
-                      session.pjLunchAutoReplySentFor = _audioLunch.updatedAt;
-                      session.pjLunchAutoReplySentAt  = new Date().toISOString();
-                      await saveSession(from, session);
-                      // Não enviar aqui — retornar o texto e deixar o chamador (linha
-                      // com `if (audioReply) await sendTextMessage(...)`) fazer o único envio.
-                      return outgoingReply(_lunchMsg, replyRef);
-                    }
-                  } catch { /* falha silenciosa */ }
-                }
+                // Almoço PJ — aviso operacional único por período (sem IA)
+                const _audioLunch = await sendPjLunchNoticeIfDue(from, session);
+                if (_audioLunch) return _audioLunch;
 
                 await saveSession(from, session);
                 return null;
