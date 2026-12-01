@@ -111,6 +111,7 @@ async function handleReopen(req, res) {
 
         if (needsReopen) {
           session.status         = "aguardando_humano";
+          session.panelType      = clientType; // reabre no painel do perfil do contato (etapa coerente)
           session.pipelineStatus = targetPipeline;
           session.resolvedAt     = null;
         }

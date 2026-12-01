@@ -10,6 +10,7 @@ import { withAuth } from "../lib/auth/guard.js";
 import { persistSession, persistContact, persistPipelineOrder } from "../lib/crm-shadow-write/persist-session.js";
 import { applyStageColor } from "../lib/agent/card-color.js";
 import { ensureCycle } from "../lib/agent/events.js";
+import { panelOf, isPanelType } from "../lib/panel.js";
 
 let redisClient = null;
 
@@ -63,8 +64,9 @@ const ALLOWED_FIELDS = [
   "clientName",
   "cardTitle",
   "demandType",
-  "clientType",
   "pipelineStatus",
+  // V2.1.2: "clientType" deste endpoint é o toggle PF/PJ do card = PAINEL
+  // operacional (session.panelType). Não altera o perfil comercial (clientType).
   // "priorityManual" — removido na V2.1 (cor manual extinta). O valor histórico
   // continua gravado na sessão e não é apagado; só não é mais editável.
 ];
@@ -119,6 +121,11 @@ async function handler(req, res) {
           updated.push(field);
         }
       }
+      const panel = body.panelType ?? body.clientType;
+      if (isPanelType(panel)) {
+        session.panelType = panel;
+        updated.push("panelType");
+      }
       // V2.1: etapa alterada pelo painel = movimentação humana → cor da etapa.
       if (body.pipelineStatus !== undefined) {
         ensureCycle(session);
@@ -135,7 +142,6 @@ async function handler(req, res) {
         lastPipelineStatus:     savedSession.pipelineStatus || "",
       };
       if (body.clientName) contactUpdate.clientName = body.clientName;
-      if (body.clientType) contactUpdate.clientType = body.clientType;
       if (body.demandType) contactUpdate.demandType = body.demandType;
       await upsertContact(redis, phone, contactUpdate);
     }
@@ -150,7 +156,9 @@ async function handler(req, res) {
       clientName:     savedSession.clientName     || "—",
       cardTitle:      savedSession.cardTitle      || "",
       demandType:     savedSession.demandType     || "outro",
-      clientType:     savedSession.clientType     || "pf",
+      clientType:     panelOf(savedSession), // painel (o painel usa este campo nas abas)
+      panelType:      panelOf(savedSession),
+      profileType:    savedSession.clientType || null,
       pipelineStatus: savedSession.pipelineStatus || "novo",
     });
   } catch (err) {

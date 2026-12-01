@@ -15,6 +15,7 @@
 
 import { randomUUID } from "node:crypto";
 import { persistFeedbackRecord } from "../../lib/crm-shadow-write/persist-session.js";
+import { panelOf } from "../../lib/panel.js";
 
 // Retenção dos registros de feedback — usados futuramente para métricas e
 // relatórios históricos. Independente do TTL das sessões operacionais.
@@ -30,10 +31,10 @@ export function feedbackKey(feedbackId) {
   return `${FEEDBACK_KEY_PREFIX}${feedbackId}`;
 }
 
-// Mesmo fallback de clientType já usado em queue.js/conversations.js/metrics.js —
-// mantém o comportamento atual do CRM para sessões sem clientType explícito.
+// Painel operacional da conversa (as etapas terminais são do painel). Sessões
+// antigas sem panelType mantêm o fallback de sempre (clientType / cotacao_pj).
 export function resolveClientTypeForFeedback(session) {
-  return session.clientType || (session.demandType === "cotacao_pj" ? "pj" : "pf");
+  return panelOf(session);
 }
 
 // Regra de elegibilidade aprovada: venda concluída = status terminal do

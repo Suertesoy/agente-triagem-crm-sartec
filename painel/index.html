@@ -945,9 +945,6 @@
       display: block;        /* remove clamp no foco */
       overflow: visible;
     }
-    .card.card-summary-expanded .card-zone-mid {
-      display: block;
-    }
     .card-title:empty::before {
       content: attr(data-placeholder);
       color: var(--text-muted);
@@ -3627,27 +3624,6 @@
       box-shadow: 0 0 0 2px rgba(26, 42, 94, 0.15);
       outline: none;
     }
-    .card-summary-toggle {
-      font-size: .7rem;
-      font-weight: 500;
-      color: var(--text-muted);
-      background: transparent;
-      border: 1px solid transparent;
-      cursor: pointer;
-      padding: 2px 5px;
-      border-radius: 5px;
-      transition: all .15s;
-      flex-shrink: 0;
-      opacity: .65;
-      margin-left: auto;
-      line-height: 1;
-    }
-    .card-summary-toggle:hover {
-      background: rgba(26,42,94,.06);
-      color: var(--brand-navy);
-      border-color: rgba(26,42,94,.15);
-      opacity: 1;
-    }
 
     /* ── Botão Nova conversa ── */
     .convs-new-btn {
@@ -4309,6 +4285,25 @@
     .card-footer-row .pf-pj-toggle   { justify-self: start; }
     .card-footer-row .card-footer-timer { justify-self: center; }
     .card-footer-row .btn-resolve-inline { justify-self: end; }
+    /* Rodapé responsivo pela LARGURA DO CARD (não da tela): quando PF/PJ, tempo
+       e Finalizar não cabem na mesma linha, Finalizar desce para a 2ª linha,
+       centralizado, sem reduzir fonte nem cortar. */
+    .card-zone-footer { container-type: inline-size; container-name: card-footer; }
+    @container card-footer (max-width: 236px) {
+      .card-footer-row {
+        grid-template-columns: auto auto;
+        justify-content: space-between;
+        row-gap: 6px;
+      }
+      .card-footer-row .pf-pj-toggle      { grid-column: 1; grid-row: 1; justify-self: start; }
+      .card-footer-row .card-footer-timer { grid-column: 2; grid-row: 1; justify-self: end; }
+      .card-footer-row .btn-resolve-inline {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        justify-self: center;
+        margin-left: 0;
+      }
+    }
     .card-footer-row .card-expand-btn {
       justify-self: end;
       font-size: .84rem;
@@ -4517,24 +4512,6 @@
       /* Cards: leve compactação sem perder informação */
       .card { padding: 14px 13px 12px; border-radius: 16px; }
 
-      /* Rodapé do card: PF/PJ + tempo na linha 1, Finalizar abaixo (linha 2)
-         para não estourar a base do card em telas compactas */
-      .card-footer-row {
-        grid-template-columns: 1fr auto;
-        grid-template-rows: auto auto;
-        row-gap: 6px;
-      }
-      .card-footer-row .pf-pj-toggle      { grid-column: 1; grid-row: 1; justify-self: start; }
-      .card-footer-row .card-footer-timer { grid-column: 2; grid-row: 1; justify-self: end; }
-      .card-footer-row .btn-resolve-inline {
-        grid-column: 1 / -1;
-        grid-row: 2;
-        justify-self: stretch;
-        width: 100%;
-        margin-left: 0;
-        padding: 6px 10px;
-        text-align: center;
-      }
     }
 
     /* ── Telas compactas de desktop com pouca altura ─────────── */
@@ -6806,21 +6783,6 @@ const pendingCardMoves = new Map(); // phone -> { moveId, kind: "status"|"order"
 let _lastClientTypeChange = null; // { phone, oldType, oldPipelineStatus }
 const _expandedCards = new Set(); // phones com card expandido no kanban
 const reopeningCards = new Set(); // phones com card sendo reaberto no kanban
-const _summaryExpanded = new Set(); // phones com resumo expandido no kanban
-
-function toggleCardSummary(event, phone) {
-  event.stopPropagation();
-  if (_summaryExpanded.has(phone)) _summaryExpanded.delete(phone);
-  else _summaryExpanded.add(phone);
-  if (window.innerWidth <= 768) {
-    const conv = allConvs.find(c => c.phone === phone);
-    const tabId = conv?.clientType || "pf";
-    renderMobStageCards(tabId, _mobActiveStage[tabId] || "novo");
-  } else {
-    renderPipeline(allConvs);
-  }
-}
-
 // mídia modal
 let mediaModalBase64 = null;
 let mediaModalMime   = null;
@@ -9073,7 +9035,6 @@ function buildCard(c, col, cols) {
   const isTemplateFailed = !isResolved && c.lastTemplateDeliveryStatus === "failed";
   if (isTemplateFailed) cls += " template-failed";
   if (reopeningCards.has(c.phone)) cls += " card-reopening";
-  if (_summaryExpanded.has(c.phone)) cls += " card-summary-expanded";
   card.className = cls;
   card.dataset.cor = isResolved ? "resolvido" : cardColor;
 
@@ -9129,17 +9090,6 @@ function buildCard(c, col, cols) {
       ${attendantChip}
     </div>
 
-    <div class="card-zone-mid" onclick="event.stopPropagation()">
-      <div class="card-title" contenteditable="false" data-phone="${esc(c.phone)}"
-        onmousedown="this.contentEditable='false'"
-        onclick="event.stopPropagation()"
-        ondblclick="event.stopPropagation(); this.contentEditable='true'; this.focus(); document.execCommand('selectAll', false, null);"
-        onblur="saveCardField(this,'cardTitle'); this.contentEditable='false'"
-        onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}"
-        data-placeholder="${esc(!cardTitle ? (resumoOperacional(c) || 'Resumo do pedido...') : '')}"
-        title="${cardTitle ? esc(cardTitle) + ' — duplo clique para editar' : 'Duplo clique para adicionar resumo do pedido'}">${esc(cardTitle)}</div>
-    </div>
-
     <div class="card-cat-row" onclick="event.stopPropagation()">
       <span class="card-cat-label">CATEGORIA:</span>
       <select class="demand-select ${demandClass(c.demandType)}"
@@ -9149,7 +9099,6 @@ function buildCard(c, col, cols) {
           `<option value="${k}"${k===c.demandType?" selected":""}>${v}</option>`
         ).join("")}
       </select>
-      <button class="card-summary-toggle" onclick="event.stopPropagation();toggleCardSummary(event,'${esc(c.phone)}')" title="${_summaryExpanded.has(c.phone)?'Retrair resumo':'Expandir resumo'}" aria-label="${_summaryExpanded.has(c.phone)?'Retrair resumo':'Expandir resumo'}">${_summaryExpanded.has(c.phone)?'▲':'▼'}</button>
     </div>
 
     ${isTemplateFailed
@@ -9186,7 +9135,6 @@ function buildCard(c, col, cols) {
             onclick="event.stopPropagation();quickResolveCard('${esc(c.phone)}')"
             title="Resolver atendimento">✓ Finalizar</button>` : ""}
       </div>
-      ${buildExpandBody(c, clientType)}
       ${isResolved && (c.resolvedAt || _psInd) ? `<div class="card-resolved-line">${c.resolvedAt ? `<span>Resolvido ${relTime(c.resolvedAt)}</span>` : ""}${c.resolvedAt && _psInd ? `<span aria-hidden="true">·</span>` : ""}${_psInd}</div>` : ""}
       ${!isResolved ? `<div class="mob-stage-mover" onclick="event.stopPropagation()">
         <span class="mob-stage-label">Etapa:</span>
@@ -15236,15 +15184,13 @@ const OB_STEPS_KANBAN = [
   { sel: ".tab-bar",           title: "Pessoa Física e Pessoa Jurídica", text: "O Kanban tem filas separadas para Pessoa Física e Pessoa Jurídica. Use essas abas para alternar entre os dois tipos de atendimento, porque cada um tem etapas diferentes." },
   { sel: "#tab-convs",         title: "Conversas e Contatos",            text: "A aba Conversas funciona como um histórico geral, parecido com o WhatsApp Web. Ali você busca atendimentos, abre conversas, acompanha a janela do WhatsApp e acessa Contatos para consultar ou editar dados dos clientes." },
   { sel: ".pipeline-wrap",     title: "Kanban de atendimento",           text: "Cada coluna representa uma etapa do atendimento. Arraste os cards entre as colunas para manter a fila atualizada e mostrar em que ponto cada pedido está." },
-  { sel: ".card",              title: "Card do cliente",                 text: "Cada card representa um atendimento. Ele reúne o cliente, o resumo do pedido, a categoria, a janela do WhatsApp e os principais botões de ação." },
+  { sel: ".card",              title: "Card do cliente",                 text: "Cada card representa um atendimento. Ele reúne o cliente, as etiquetas, a categoria, a janela do WhatsApp e os principais botões de ação." },
   { sel: ".card-name",         title: "Nome do cliente",                 text: "O nome identifica quem está sendo atendido. Quando necessário, ele pode ser ajustado para manter o card claro para toda a equipe." },
-  { sel: ".card-title",        title: "Resumo do atendimento",           text: "O resumo mostra rapidamente o que o cliente precisa. Use essa área para entender o pedido sem abrir a conversa inteira." },
   { sel: ".demand-select",     title: "Categoria do pedido",             text: "A categoria ajuda a identificar o tipo de solicitação, como produtos, dúvida, lista escolar ou cotação PJ. Ela também pode ser ajustada quando o atendimento mudar de contexto." },
   { sel: ".card-footer-timer", title: "Janela do WhatsApp",              text: "O tempo indica a situação da janela de atendimento. Com a janela aberta, é possível responder livremente. Com a janela fechada, será necessário usar um template aprovado." },
   { sel: ".card-open-hint",    title: "Abrir conversa",                  text: "Use este botão para abrir o histórico completo do cliente, responder mensagens, enviar imagem ou PDF e acompanhar os detalhes do atendimento." },
   { sel: ".pf-pj-toggle",      title: "Tipo de cliente",                 text: "Use PF ou PJ para classificar o atendimento corretamente. Isso ajuda a manter o cliente na fila certa e com o fluxo adequado." },
   { sel: ".btn-resolve-inline", title: "Finalizar atendimento",          text: "Quando o atendimento estiver concluído, use Finalizar ou Resolver para arquivar a conversa e liberar a fila." },
-  { sel: ".card-summary-toggle", title: "Expandir resumo",               text: "Use o botão ▲/▼ para expandir ou retrair o resumo do card e ver mais detalhes do pedido sem abrir o chat." },
 ];
 
 // Tour da aba Conversas
@@ -15824,7 +15770,7 @@ document.addEventListener("DOMContentLoaded", function() {
   // Dica de onboarding sobre edição de cards
   if (!localStorage.getItem("sartec_onboarding_dblclick_v2")) {
     setTimeout(() => {
-      showToast("Dica: agora nome e resumo do card editam com duplo clique.", "t-ok");
+      showToast("Dica: o nome do card edita com duplo clique.", "t-ok");
       localStorage.setItem("sartec_onboarding_dblclick_v2", "true");
     }, 2000);
   }
@@ -16431,6 +16377,12 @@ function _sslParseLooseItems(block) {
   for (const line of block.split("\n")) {
     const t = line.trim().replace(/^\*+|\*+$/g, "").trim();
     if (!t) continue;
+    // Detalhes do item anterior: sugestão da escola e quantidade ajustada no site.
+    const last = items[items.length - 1];
+    const sug = t.match(/^Sugestão da escola\s*:\s*(.+)/i);
+    if (sug && last) { last.obs.push("sugestão da escola: " + sug[1].trim()); continue; }
+    const adj = t.match(/^Quantidade ajustada no site\.?\s*Leitura inicial\s*:\s*(\d+)/i);
+    if (adj && last) { last.obs.push("quantidade ajustada no site (leitura inicial: " + adj[1] + ")"); continue; }
     const m = t.match(qtyRe);
     if (m) items.push(_sslSplitItemObs(m[1], m[2].trim()));
   }

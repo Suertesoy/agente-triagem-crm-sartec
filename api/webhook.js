@@ -13,9 +13,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import Redis from "ioredis";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { uploadMedia, getMediaUrl } from "./_lib/media-storage.js";
+import { uploadMedia, getMediaUrl, downloadMedia as downloadStoredMedia } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
-import { scheduleBurst } from "../lib/agent-burst.js";
+import { scheduleBurst, clearBurst, extendBurstForIncomingMedia } from "../lib/agent-burst.js";
+import { panelOf } from "../lib/panel.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
 import {
   getResolvedReturnMode, resetToNewCycle, reopenForHuman, markTriageVisible,
@@ -40,7 +41,7 @@ import {
   deriveAttendanceState, publicReplyAllowed, ownershipFingerprint, mergeLiveOwnership, ATTENDANCE_STATES,
 } from "../lib/agent/v2/attendance.js";
 import { PROMPT_VERSION as V2_PROMPT_VERSION } from "../lib/agent/v2/prompt.js";
-import { cycleClientTexts } from "../lib/agent/v2/context.js";
+import { cycleClientTexts, pendingClientMessages } from "../lib/agent/v2/context.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
 import { mergeItems, cycleItems, formatItem } from "../lib/agent/briefing.js";
 import { EXCEPTIONS_SETTING_KEY } from "../lib/agent/calendar/store-hours.js";
@@ -1051,10 +1052,6 @@ const PJ_HANDOFF_MSG =
   "Se quiser agilizar, pode mandar seu pedido por texto, foto, áudio ou arquivo com os itens que precisa para orçamento.\n\n" +
   "Se tiver o CNPJ em mãos, pode enviar também para anexarmos ao atendimento — é opcional.";
 
-const PJ_LUNCH_HANDOFF_MSG =
-  "Perfeito, registrei as informações. Vou passar para nossa equipe responsável por empresas. " +
-  "No momento esse setor está em horário de almoço, mas sua solicitação será respondida assim que o setor retornar.";
-
 const PF_GREETING_MSG =
   "Perfeito! Me conte o que você precisa. Pode mandar texto, fotos, áudio ou arquivo — vou reunir as informações para te ajudar.";
 
@@ -1072,18 +1069,24 @@ async function handlePjInstantHandoff(session, phone) {
     session.clientType = "pj";
     if (!session.demandType) session.demandType = "cotacao_pj";
     await commitHandoff(phone, session, { reason: "pj", trigger: "pj_instant", noMessage: true });
+    // Almoço PJ: o aviso operacional fixo substitui a mensagem da IA (sem chamada ao modelo).
+    const _lunchNotice = await sendPjLunchNoticeIfDue(phone, session);
+    if (_lunchNotice) return _lunchNotice;
     return runConversationalTurnV2(phone, session, {
       events: ["o cliente se identificou como Pessoa jurídica e o sistema encaminhou para a equipe de empresas"],
     });
   }
-  let msg = PJ_HANDOFF_MSG;
-  try {
-    const _lunch = await getPjLunchMode();
-    if (_lunch.enabled) msg = PJ_LUNCH_HANDOFF_MSG;
-  } catch { /* falha silenciosa — usa mensagem padrão */ }
-
   session.clientType = "pj";
   if (!session.demandType) session.demandType = "cotacao_pj";
+
+  let _lunchPeriod = null;
+  try { _lunchPeriod = await pjLunchNoticePeriod(session); } catch { /* usa a mensagem padrão */ }
+  if (_lunchPeriod) {
+    await commitHandoff(phone, session, { reason: "pj", trigger: "pj_instant", noMessage: true, silentAfter: true });
+    console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=true`);
+    return sendPjLunchNoticeIfDue(phone, session);
+  }
+  const msg = PJ_HANDOFF_MSG;
 
   // postHandoffReplySent=true: silêncio total — nem a janela operacional de 5min se aplica a PJ.
   // O estado é gravado e verificado ANTES de a mensagem poder sair.
@@ -1093,7 +1096,7 @@ async function handlePjInstantHandoff(session, phone) {
     replyText: msg,
     silentAfter: true,
   });
-  console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=${msg === PJ_LUNCH_HANDOFF_MSG}`);
+  console.log(`[PJ instant] 🏢 handoff imediato +${phone} lunch=false`);
   return reply;
 }
 
@@ -1130,6 +1133,58 @@ function pendingUserTurn(session) {
 }
 
 /**
+ * Mídia chegando (download/transcrição em andamento): se o cliente tem um turno
+ * agrupado pendente, adia o fechamento para não responder antes de o arquivo
+ * entrar no histórico. Melhor esforço: falha aqui nunca bloqueia a mensagem.
+ */
+async function holdBurstForIncomingMedia(phone) {
+  try {
+    await withSessionLock(getRedis(), phone, () => extendBurstForIncomingMedia(getRedis(), phone));
+  } catch (e) {
+    console.error(`[Burst] ⚠️ não foi possível adiar o turno pela mídia ${phoneRef(phone)}: ${e.message}`);
+  }
+}
+
+// V2.1.2: limites do turno agrupado com vários arquivos (uma única chamada ao Haiku).
+// Acima disso, nada é anexado e a conversa vai para a equipe com o conjunto completo.
+const TURN_MEDIA_MAX_FILES = 5;
+const TURN_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Turno agrupado (sweep): TODAS as fotos/PDFs do turno pendente, na ordem, para a
+ * IA ler junto com o texto numa única chamada. Arquivos demais, grandes demais ou
+ * que não puderam ser recuperados → nenhum anexo e mediaReadable=false: a política
+ * encaminha à equipe ("midia_nao_interpretada") e o contexto diz quantos chegaram.
+ * Os arquivos continuam no histórico (R2) para o atendente em qualquer caso.
+ */
+async function loadPendingTurnMediaV2(session) {
+  const files = pendingClientMessages(session).filter((x) => x.mediaType === "image" || x.mediaType === "document");
+  const mediaRefs = files.map((m) => ({ createdAt: m.createdAt, metaMessageId: m.metaMessageId || null }));
+  if (!files.length) return { mediaPayload: null, mediaReadable: null, mediaRefs };
+  if (files.length > TURN_MEDIA_MAX_FILES) {
+    console.log(`[BurstSweep] 📎 ${files.length} arquivos no turno (limite ${TURN_MEDIA_MAX_FILES}) — encaminha sem anexar`);
+    return { mediaPayload: null, mediaReadable: false, mediaRefs };
+  }
+  const out = [];
+  let bytes = 0;
+  try {
+    for (const m of files) {
+      const mimeType = m.mediaMimeType || (m.mediaType === "document" ? "application/pdf" : "image/jpeg");
+      let base64 = m.mediaData || null;
+      if (!base64 && m.mediaStorageKey) base64 = Buffer.from(await downloadStoredMedia(m.mediaStorageKey)).toString("base64");
+      if (!base64) throw new Error("arquivo sem conteúdo armazenado");
+      bytes += Math.floor(base64.length * 3 / 4);
+      if (bytes > TURN_MEDIA_MAX_BYTES) throw new Error(`arquivos acima de ${TURN_MEDIA_MAX_BYTES} bytes`);
+      out.push({ mimeType, base64 });
+    }
+  } catch (e) {
+    console.error(`[BurstSweep] ⚠️ mídia do turno não anexada: ${e.message}`);
+    return { mediaPayload: null, mediaReadable: false, mediaRefs };
+  }
+  return { mediaPayload: out.length === 1 ? out[0] : out, mediaReadable: true, mediaRefs };
+}
+
+/**
  * PF identificado (botão ou sinal textual).
  *  - Cliente ainda não pediu nada → 1 mensagem curta determinística; a triagem
  *    normal (com burst) segue depois.
@@ -1141,9 +1196,15 @@ async function handlePfGreeting(session, phone) {
   session.clientType = "pf";
   if (isConversationalV2Enabled()) {
     // V2: a IA responde ao que o cliente já pediu (antes do clique) ou faz a abertura — sem saudação fixa.
+    // Sem resposta imediata ao clique: o cliente tem espaço para escrever. O turno
+    // agrupado (burst) responde depois da pausa, já com o que ele disse antes,
+    // durante ou depois da escolha — ou com uma pergunta curta, se não disse nada.
     const pending = pendingUserTurn(session);
     if (pending.hasMedia || isSubstantiveText(pending.text)) markTriageVisible(session);
-    return runConversationalTurnV2(phone, session, { events: ["o cliente se identificou como Pessoa física"] });
+    await saveSession(phone, session);
+    await scheduleBurst(getRedis(), phone);
+    console.log(`[Burst] ⏳ PF selecionado — aguardando o cliente ${phoneRef(phone)}`);
+    return null;
   }
 
   const pending = pendingUserTurn(session);
@@ -1270,9 +1331,10 @@ async function classifyPfPjAndRespond(session, phone, textToCheck, contentForHis
  * Pós-handoff nunca precisa agendar — o agente já está em silêncio.
  */
 function shouldDeferForBurst(session) {
-  if (session.handoffDone) return false;
-  if (session.clientType === "pj") return false;
-  return true;
+  if (!session.handoffDone) return session.clientType !== "pj"; // PJ: encaminhamento imediato
+  // V2: já encaminhada e aguardando a equipe (a IA ainda pode falar): as mensagens
+  // também são agrupadas, em vez de uma chamada ao modelo por fragmento.
+  return isConversationalV2Enabled() && publicReplyAllowed(deriveAttendanceState(session).state);
 }
 
 function hasMedia(msg) {
@@ -1491,6 +1553,8 @@ async function handleResolvedReturn(phone, session, { text = "", hasMedia = fals
     if (isConversationalV2Enabled()) {
       // V2: a garantia continua (encaminhamento gravado antes); a mensagem é da IA, com o contexto do retorno.
       await commitHandoff(phone, session, { reason, priority: trigger?.priority || "normal", trigger: "return_after_resolve", noMessage: true });
+      const _lunchNotice = await sendPjLunchNoticeIfDue(phone, session);
+      if (_lunchNotice) return _lunchNotice;
       return runConversationalTurnV2(phone, session, {
         events: [`o cliente voltou depois de um atendimento resolvido e o sistema reabriu e encaminhou para a equipe (motivo: ${reason})`],
       });
@@ -1519,6 +1583,53 @@ async function getPjLunchMode() {
   } catch {
     return { enabled: false };
   }
+}
+
+// Aviso operacional do Almoço PJ: texto fixo, sem IA. Não menciona empresas/PJ
+// (a conversa pode ser de uma pessoa física transferida para o painel PJ).
+const PJ_LUNCH_NOTICE =
+  "Nossa equipe de atendimento por este canal está em horário de almoço, mas a papelaria continua funcionando normalmente.\n\n" +
+  "Caso precise de atendimento imediato, você pode ligar para o nosso balcão pelo telefone (12) 3934-1666.";
+
+/**
+ * Período de almoço ainda sem aviso para esta conversa, ou null.
+ * O critério é exclusivamente o PAINEL operacional atual (panelOf: toggle do
+ * card), nunca o perfil comercial, em qualquer etapa e com ou sem posse humana. O período é o
+ * updatedAt da ativação: um novo almoço permite um novo aviso.
+ */
+async function pjLunchNoticePeriod(session) {
+  if (panelOf(session) !== "pj" || session.status === "resolvido") return null;
+  const lunch = await getPjLunchMode();
+  if (!lunch.enabled) return null;
+  const period = lunch.updatedAt || "ativo";
+  return session.pjLunchAutoReplySentFor === period ? null : period;
+}
+
+/**
+ * Envia (no máximo uma vez por período e por conversa) o aviso de almoço.
+ * Chamar SOB o lock da sessão, com a mensagem do cliente já no histórico: o
+ * lock serializa mensagens simultâneas e a marca é gravada antes do envio.
+ * Não altera posse, perfil, classificação, etapa nem cor.
+ */
+async function sendPjLunchNoticeIfDue(phone, session) {
+  let period = null;
+  try { period = await pjLunchNoticePeriod(session); } catch { /* sem leitura: sem aviso */ }
+  if (!period) return null;
+  const replyRef = addMessage(session, "assistant", PJ_LUNCH_NOTICE, { pjLunchAutoReply: true, noHandoffDetect: true });
+  session.pjLunchAutoReplySentFor = period;
+  session.pjLunchAutoReplySentAt  = new Date().toISOString();
+  await saveSession(phone, session);
+  console.log(`[PJ lunch] 🍽️ aviso de almoço enviado ${phoneRef(phone)}`);
+  return outgoingReply(PJ_LUNCH_NOTICE, replyRef);
+}
+
+/** Painel PJ em almoço e o aviso já saiu neste período (a conversa fica em silêncio). */
+async function pjLunchAlreadyNotified(session) {
+  if (panelOf(session) !== "pj" || !session.pjLunchAutoReplySentFor) return false;
+  try {
+    const lunch = await getPjLunchMode();
+    return Boolean(lunch.enabled) && session.pjLunchAutoReplySentFor === (lunch.updatedAt || "ativo");
+  } catch { return false; }
 }
 
 // ============================================================
@@ -1567,6 +1678,27 @@ function _sslParseItemLines(block, startMarker, endMarker) {
   return items;
 }
 
+// Formato atual do site (sem o título "*Itens que quero comprar:*"): linhas
+// "• Nx Nome (especificação)" com detalhes nas linhas seguintes — "Sugestão da
+// escola: X" e "Quantidade ajustada no site. Leitura inicial: N." — que ficam
+// junto do item (mesma leitura do parser do painel).
+function _sslParseLooseItemLines(block) {
+  const items = [];
+  const qtyRe = /^[^\d]*(\d{1,3})\s*[xX]\s+(.+)/;
+  for (const line of block.split("\n")) {
+    const t = line.trim().replace(/^\*+|\*+$/g, "").trim();
+    if (!t) continue;
+    const last = items[items.length - 1];
+    const sug = t.match(/^Sugestão da escola\s*:\s*(.+)/i);
+    if (sug && last) { last.details.push(`sugestão da escola: ${sug[1].trim()}`); continue; }
+    const adj = t.match(/^Quantidade ajustada no site\.?\s*Leitura inicial\s*:\s*(\d+)/i);
+    if (adj && last) { last.details.push(`quantidade ajustada no site (leitura inicial: ${adj[1]})`); continue; }
+    const m = t.match(qtyRe);
+    if (m) items.push({ text: `${m[1]}x ${m[2].trim()}`, details: [] });
+  }
+  return items.map((i) => (i.details.length ? `${i.text} — ${i.details.join("; ")}` : i.text));
+}
+
 /**
  * Extração determinística (sem IA) de uma mensagem [SITE_LISTA_ESCOLAR].
  * O formato já é estruturado pelo próprio site, então regex é confiável aqui
@@ -1590,9 +1722,15 @@ function extractSchoolListFromSiteText(text) {
     const escola   = _sslField(block, "Escola");
     const serie    = _sslField(block, "Ano/Série") || _sslField(block, "Ano/Serie");
     const aluno    = _sslField(block, "Nome") || (alunoNomeM ? alunoNomeM[1].trim() : "");
-    const prefCor  = _sslField(block, "Preferência de cor quando a lista não indicar") || _sslField(block, "Preferencia de cor quando a lista nao indicar");
-    const obs      = _sslField(block, "Observações sobre cores/modelos") || _sslField(block, "Observacoes sobre cores/modelos");
-    const criterio = _sslField(block, "Preferência para o orçamento") || _sslField(block, "Critério para orçamento") || _sslField(block, "Criterio para orcamento");
+    // Rótulos antigos primeiro (mensagens antigas do histórico); depois os atuais do site.
+    const prefCor  = _sslField(block, "Preferência de cor quando a lista não indicar") || _sslField(block, "Preferencia de cor quando a lista nao indicar")
+                  || _sslField(block, "Preferência de cor") || _sslField(block, "Preferencia de cor");
+    const obs      = _sslField(block, "Observações sobre cores/modelos") || _sslField(block, "Observacoes sobre cores/modelos")
+                  || _sslField(block, "Observações") || _sslField(block, "Observacoes");
+    const criterio = _sslField(block, "Preferência para o orçamento") || _sslField(block, "Critério para orçamento") || _sslField(block, "Criterio para orcamento")
+                  || _sslField(block, "Critério para o orçamento") || _sslField(block, "Criterio para o orcamento");
+    const segmento  = _sslField(block, "Segmento");
+    const anoLetivo = _sslField(block, "Ano letivo");
 
     if (idx === 0) {
       studentName = aluno || null;
@@ -1602,11 +1740,13 @@ function extractSchoolListFromSiteText(text) {
     if (sourceBlocks.length > 1 && aluno) {
       notesParts.push(`${aluno}${escola ? ` (${escola}${serie ? ", " + serie : ""})` : ""}`);
     }
+    if (segmento || anoLetivo) notesParts.push([segmento, anoLetivo ? `ano letivo ${anoLetivo}` : ""].filter(Boolean).join(", "));
     if (prefCor)   notesParts.push(`Preferência: ${prefCor}`);
     if (obs)       notesParts.push(`Obs: ${obs}`);
     if (criterio)  notesParts.push(`Critério: ${criterio}`);
 
-    allItems.push(..._sslParseItemLines(block, "*Itens que quero comprar:*", "*Itens marcados como Não quero:*"));
+    const _oldItems = _sslParseItemLines(block, "*Itens que quero comprar:*", "*Itens marcados como Não quero:*");
+    allItems.push(...(_oldItems.length ? _oldItems : _sslParseLooseItemLines(block)));
   });
 
   return {
@@ -1768,7 +1908,7 @@ function isSiteSchoolListMessage(text) {
 
 /**
  * Processa listas escolares recebidas via site sem passar pelo fluxo de triagem.
- * - clientType  → "pj" (roteamento interno; nunca exposto ao cliente)
+ * - panelType   → "pj" (painel operacional da Ana; o perfil comercial não muda)
  * - demandType  → "lista"
  * - status      → "aguardando_humano"
  * Preserva a mensagem completa no histórico e envia resposta única ao cliente.
@@ -1785,8 +1925,9 @@ async function handleSiteSchoolList(from, text, name, msgMeta) {
     if (name) session.clientName = name;
     session.clientPhone = from;
 
-    // Roteamento interno: PJ operacional / lista escolar
-    session.clientType  = "pj";
+    // Roteamento interno: painel PJ (orçamento de listas). O perfil comercial não é
+    // inferido do painel: quem pede lista escolar costuma ser pessoa física.
+    session.panelType   = "pj";
     session.demandType  = "lista";
     applyHandoffState(session, { reason: "orcamento_lista", trigger: "site_form", fromStatus: session.status || null }, now, { silentAfter: true });
 
@@ -1894,6 +2035,7 @@ async function handleSiteCatalogQuote(from, text, name, msgMeta, catalogType) {
     // Marcador do site é a fonte de verdade para ESTA solicitação — não deixa
     // o clientType histórico (contato conhecido) sobrescrever o pedido atual.
     session.clientType     = catalogType === "PJ" ? "pj" : "pf";
+    delete session.panelType; // pedido novo vai para o painel do perfil declarado no site
     session.demandType     = catalogType === "PJ" ? "cotacao_pj" : "produto";
     session.pipelineStatus = "novo";
     session.resolvedAt     = null;
@@ -2175,7 +2317,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
           { type: "text", text: userText || "O cliente enviou esta mídia." },
         ]
       : (userText || "");
-    return handleTemplateResumeReply(session, phone, _resumeContent, meta, _now);
+    return (await handleTemplateResumeReply(session, phone, _resumeContent, meta, _now)) ?? sendPjLunchNoticeIfDue(phone, session);
   }
 
   // ── Retorno pós-resolução ──────────────────────────────────────────────────
@@ -2192,7 +2334,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
       text: userText || "", hasMedia: Boolean(mediaPayload), meta, now: _now,
       mode: _resolvedMode, userContent: _returnContent,
     });
-    if (_returnResult !== CONTINUE_NORMAL_FLOW) return _returnResult;
+    if (_returnResult !== CONTINUE_NORMAL_FLOW) return _returnResult ?? sendPjLunchNoticeIfDue(phone, session);
     session.lastUserMessageAt = _now.toISOString();
     session.windowExpiresAt   = new Date(_now.getTime() + 24 * 60 * 60 * 1000).toISOString();
   }
@@ -2266,6 +2408,23 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   if (_classifyResult !== DEFER_TO_NORMAL_FLOW) return _classifyResult;
   // ──────────────────────────────────────────────────────────────────────────
 
+  // ── Almoço PJ — aviso operacional (sem IA), antes de qualquer resposta automática ──
+  // Conversa no painel PJ: avisa uma vez por período; depois do aviso, a conversa já
+  // encaminhada fica em silêncio até o fim do almoço (sem resposta concorrente).
+  if (panelOf(session) === "pj") {
+    let _lunchDue = null;
+    try { _lunchDue = await pjLunchNoticePeriod(session); } catch { /* segue o fluxo normal */ }
+    if (_lunchDue || (session.handoffDone && await pjLunchAlreadyNotified(session))) {
+      const _lunchContent = (meta.mediaData || meta.mediaStorageKey) ? textToCheck : (textToCheck || "[mensagem]");
+      raisePriorityIfUrgent(session, textToCheck);
+      addMessage(session, "user", _lunchContent, meta);
+      const _notice = await sendPjLunchNoticeIfDue(phone, session);
+      if (_notice) return _notice;
+      await saveSession(phone, session);
+      return null;
+    }
+  }
+
   const decision = shouldRespond(session, textToCheck);
 
   if (decision === "post_handoff_default") {
@@ -2284,26 +2443,6 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
     const _silContent = (meta.mediaData || meta.mediaStorageKey) ? textToCheck : (textToCheck || "[mensagem]");
     raisePriorityIfUrgent(session, textToCheck);
     addMessage(session, "user", _silContent, meta);
-
-    // PJ Almoço — auto-resposta única para PJ já triado em silêncio pós-handoff
-    if (!isConversationalV2Enabled() && session.clientType === "pj" && session.status !== "resolvido") {
-      try {
-        const _lunchSt = await getPjLunchMode();
-        if (_lunchSt.enabled && session.pjLunchAutoReplySentFor !== _lunchSt.updatedAt) {
-          const _lunchMsg = "Olá! Estou em horário de almoço agora, assim que retornar atendo a sua solicitação.";
-          const replyRef = addMessage(session, "assistant", _lunchMsg, { pjLunchAutoReply: true });
-          session.pjLunchAutoReplySentFor = _lunchSt.updatedAt;
-          session.pjLunchAutoReplySentAt  = new Date().toISOString();
-          await saveSession(phone, session);
-          // Não enviar aqui — retornar o texto e deixar handleIncomingMessage
-          // fazer o único envio (mesma convenção de todo o resto de chatWithAgent).
-          return outgoingReply(_lunchMsg, replyRef);
-        }
-      } catch (_lunchErr) {
-        // Falha ao gravar a auto-resposta de almoço: não envia (estado não gravado).
-        console.error(`[PJ lunch] ❌ ${_lunchErr.message}`);
-      }
-    }
 
     // V2: atendente conduzindo → sem resposta, mas o briefing incorpora o que o cliente disse.
     await refreshBriefingSilentV2(phone, session);
@@ -2365,12 +2504,17 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   const _trigger = deterministicHandoffTrigger(textToCheck, { explicitHuman: _explicitHuman });
   if (shouldDeferForBurst(session) && !_trigger) {
     // Pedido já completo (texto substantivo ou mídia): espera menos que um turno fragmentado.
-    await scheduleBurst(getRedis(), phone, Date.now(), { fast: Boolean(mediaPayload) || isSubstantiveText(textToCheck) });
+    await scheduleBurst(getRedis(), phone, Date.now(), {
+      fast: Boolean(mediaPayload) || isSubstantiveText(textToCheck), postHandoff: Boolean(session.handoffDone),
+    });
     console.log(`[Burst] ⏳ agregando turno +${phone}`);
     return null;
   }
   // ──────────────────────────────────────────────────────────────────────────
 
+  // Resposta imediata (pedido de humano, reclamação, urgência): este turno já cobre as
+  // mensagens agrupadas até aqui — o sweep não responde a elas de novo.
+  await clearBurst(getRedis(), phone);
   return runAgentCompletion(phone, session, { textToCheck, mediaPayload, resolvedMode: _resolvedMode, forcedTrigger: _trigger });
   });
 }
@@ -2522,7 +2666,7 @@ async function applyAgentDecision(phone, session, outcome, { effectiveText = "",
     if (isPJ) {
       let lunch = false;
       try { lunch = Boolean((await getPjLunchMode()).enabled); } catch { /* usa padrão */ }
-      replyText = lunch ? PJ_LUNCH_HANDOFF_MSG : PJ_HANDOFF_MSG;
+      replyText = lunch ? PJ_LUNCH_NOTICE : PJ_HANDOFF_MSG;
     }
     delete session.outOfScopeOnly;
     const reply = await commitHandoff(phone, session, {
@@ -2626,6 +2770,7 @@ const AGENT_V2_TRACE_TTL = 7 * 24 * 60 * 60;
 const AGENT_V2_TRACE_MAX = 30;
 
 function v2MediaFor(mediaPayload) {
+  if (Array.isArray(mediaPayload)) return mediaPayload.map(v2MediaFor).filter(Boolean);
   if (!mediaPayload?.base64) return null;
   return { kind: mediaPayload.mimeType === "application/pdf" ? "document" : "image", mimeType: mediaPayload.mimeType, base64: mediaPayload.base64 };
 }
@@ -2714,7 +2859,7 @@ async function refreshBriefingSilentV2(phone, session, { now = new Date(), clien
 }
 
 /** Passo 1 (pode rodar fora do lock): contexto + modelo. events = ações do sistema já executadas neste turno. */
-async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, now = new Date(), client = anthropic } = {}) {
+async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, mediaRefs = null, now = new Date(), client = anthropic } = {}) {
   const attendance = deriveAttendanceState(session, now);
   let contact = null;
   try { const raw = await getRedis().get(`sartec:contact:${phone}`); contact = raw ? JSON.parse(raw) : null; } catch { /* sem contato */ }
@@ -2723,7 +2868,7 @@ async function planConversationalTurnV2(phone, session, { events = [], mediaPayl
   const model = getV2Model();
   const effort = getV2Effort();
   const base = {
-    attendance, model, effort, events, mediaReadable, mediaPayload, startedFingerprint: ownershipFingerprint(session),
+    attendance, model, effort, events, mediaReadable, mediaPayload, mediaRefs, startedFingerprint: ownershipFingerprint(session),
     // Diagnóstico/simulador: o estado exato que o modelo viu (permite repetir o turno com outro modelo).
     sessionSnapshot: traceContextEnabled() ? structuredClone(session) : undefined,
   };
@@ -2819,8 +2964,18 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   } else {
     delete session.outOfScopeOnly;
   }
+  // Arquivos do turno que a IA não conseguiu ler ficam marcados (o briefing aponta).
+  if (mediaReadable === false && Array.isArray(plan.mediaRefs)) {
+    for (const ref of plan.mediaRefs) {
+      const m = session.history.find((h) => h.role === "user" && h.createdAt === ref.createdAt &&
+        (h.metaMessageId || null) === ref.metaMessageId);
+      if (m) m.agentMediaUnread = true;
+    }
+  }
   // Lista escolar: mesma extração estruturada interna do fluxo anterior (não altera a resposta).
-  await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: plan.mediaPayload || null }, { persist: false });
+  // Com vários arquivos, não há extração extra por arquivo: a equipe cota a partir do histórico.
+  const _schoolMedia = Array.isArray(plan.mediaPayload) ? null : (plan.mediaPayload || null);
+  await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: _schoolMedia }, { persist: false });
 
   // Resposta: o mesmo núcleo do simulador e da comparação (engine.finalizeReply).
   const fin = await finalizeReply({
@@ -3399,6 +3554,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             let _transcriptionFailed = false;
             let _transcriptionSkipped = !_needsTranscription;
             try {
+              await holdBurstForIncomingMedia(from);
               const _audioMedia = await downloadMedia(message.audio.id);
               _audioMimeType    = _audioMedia.mimeType;
               _audioBase64      = _audioMedia.base64;
@@ -3465,7 +3621,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
               // ── Template de retomada (áudio) — prioridade máxima, ANTES de qualquer lógica de ciclo ──
               if (session.templateWaitingReply && session.lastTemplateType === "attendance_resume") {
-                return handleTemplateResumeReply(session, from, "[áudio]", _audioMeta, _audioNow);
+                return (await handleTemplateResumeReply(session, from, "[áudio]", _audioMeta, _audioNow)) ?? sendPjLunchNoticeIfDue(from, session);
               }
 
               // ── Retorno pós-resolução (áudio) ──────────────────────────────────────
@@ -3475,7 +3631,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
                   text: _audioTranscription || "", hasMedia: false, meta: _audioMeta, now: _audioNow,
                   mode: _audioResolved, userContent: "[áudio]",
                 });
-                if (_audioReturn !== CONTINUE_NORMAL_FLOW) return _audioReturn;
+                if (_audioReturn !== CONTINUE_NORMAL_FLOW) return _audioReturn ?? sendPjLunchNoticeIfDue(from, session);
                 session.lastUserMessageAt = _audioNow.toISOString();
                 session.windowExpiresAt   = new Date(_audioNow.getTime() + 24 * 60 * 60 * 1000).toISOString();
               }
@@ -3505,22 +3661,9 @@ async function handleIncomingMessage(req, res, body = req.body) {
               if (session.handoffDone) {
                 addMessage(session, "user", "[áudio]", _audioMeta);
 
-                // PJ Almoço — auto-resposta única para PJ já triado
-                if (!isConversationalV2Enabled() && session.clientType === "pj" && session.status !== "resolvido") {
-                  try {
-                    const _audioLunch = await getPjLunchMode();
-                    if (_audioLunch.enabled && session.pjLunchAutoReplySentFor !== _audioLunch.updatedAt) {
-                      const _lunchMsg = "Olá! Estou em horário de almoço agora, assim que retornar atendo a sua solicitação.";
-                      const replyRef = addMessage(session, "assistant", _lunchMsg, { pjLunchAutoReply: true });
-                      session.pjLunchAutoReplySentFor = _audioLunch.updatedAt;
-                      session.pjLunchAutoReplySentAt  = new Date().toISOString();
-                      await saveSession(from, session);
-                      // Não enviar aqui — retornar o texto e deixar o chamador (linha
-                      // com `if (audioReply) await sendTextMessage(...)`) fazer o único envio.
-                      return outgoingReply(_lunchMsg, replyRef);
-                    }
-                  } catch { /* falha silenciosa */ }
-                }
+                // Almoço PJ — aviso operacional único por período (sem IA)
+                const _audioLunch = await sendPjLunchNoticeIfDue(from, session);
+                if (_audioLunch) return _audioLunch;
 
                 await saveSession(from, session);
                 return null;
@@ -3593,6 +3736,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
                 return null;
               }
 
+              await clearBurst(getRedis(), from);
               return runAgentCompletion(from, session, { textToCheck: _audioTranscription, forcedTrigger: _audioTrigger });
             });
 
@@ -3603,6 +3747,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
           // ── IMAGEM — baixa, sobe para R2 e envia para Claude ─
           if (type === "image") {
             try {
+              await holdBurstForIncomingMedia(from);
               const media   = await downloadMedia(message.image.id);
               const caption = message.image.caption || "";
               console.log(`[webhook/media] image received id=${message.image.id} mime=${media.mimeType} size=${media.buffer.byteLength}`);
@@ -3632,6 +3777,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
           // ── PDF — sobe para R2 e envia para Claude processar ─
           if (type === "document" && message.document?.mime_type === "application/pdf") {
             try {
+              await holdBurstForIncomingMedia(from);
               const media = await downloadMedia(message.document.id);
               // BUG2 FIX: pass filename in meta so it gets persisted in history
               const pdfMeta = {
@@ -4146,5 +4292,5 @@ export {
   pendingUserTurn, commitHandoff, recoverFromAgentError, HandoffPersistError,
   detectExplicitHumanRequest,
   // agente conversacional V2
-  planConversationalTurnV2, applyConversationalTurnV2,
+  planConversationalTurnV2, applyConversationalTurnV2, loadPendingTurnMediaV2,
 };

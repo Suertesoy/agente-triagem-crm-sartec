@@ -61,7 +61,7 @@ async function handler(req, res) {
       const prevStatus = session.status;
 
       session.pipelineStatus = pipelineStatus;
-      session.clientType     = type;
+      session.panelType      = type; // V2.1.2: painel operacional; o perfil comercial (clientType) não muda
       // V2.1: movimentação humana define a cor do card pela etapa (prevalece
       // sobre a cor inicial da IA neste ciclo; persiste para todos os atendentes).
       ensureCycle(session);

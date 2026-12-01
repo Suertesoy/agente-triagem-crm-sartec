@@ -131,14 +131,19 @@ describe("V2 pelo webhook — compreensão e ações", () => {
       currentCycleStartedAt: ago(40), history: [{ role: "user", content: "vocês têm caderno de desenho A3?", createdAt: ago(31) }],
     }));
     script(turn({ intencao: "complemento_informacao", responder: false, itens: ["caderno de desenho A3, capa preta"] }));
+    // V2.1.2: aguardando a equipe, as mensagens também são agrupadas (resposta pelo sweep).
     const c1 = await sendText(phone, "de capa preta", { msgId: "w1" });
     assert.deepEqual(texts(c1.calls), []);
+    await sleep(70);
+    assert.deepEqual(texts((await callBurstSweep()).calls), []);
     assert.deepEqual((await getSession(phone)).agentItems, ["caderno de desenho A3, capa preta"], "contexto atualizado");
 
     const reply = "Poxa, desculpe a demora. Sua conversa continua na fila da equipe.";
     script(turn({ intencao: "reclamacao_atendimento", sinais: { frustracao: true, mudanca_de_assunto: false, cliente_repetiu_informacao: false, urgencia: false }, resposta: reply }));
     const c2 = await sendText(phone, "ninguém vai me responder??", { msgId: "w2" });
-    assert.deepEqual(texts(c2.calls), [reply]);
+    assert.deepEqual(texts(c2.calls), []);
+    await sleep(70);
+    assert.deepEqual(texts((await callBurstSweep()).calls), [reply]);
     const s = await getSession(phone);
     assert.equal(s.handoffPriority, "normal", "V2.1: sem destaque automático");
     assert.ok(!(s.events || []).some((e) => e.type === "attention_requested"));
@@ -181,11 +186,12 @@ describe("V2 pelo webhook — compreensão e ações", () => {
     });
     const { calls } = await sendText(phone, "estou falando com robô?", { msgId: "r1" });
     assert.deepEqual(texts(calls), []);
+    await sleep(70);
+    const sw = await callBurstSweep();
+    assert.deepEqual(texts(sw.calls), [], "resultado descartado: a posse mudou durante a geração");
     const s = await getSession(phone);
     assert.equal(s.activeAttendant?.id, "bruno", "posse gravada pelo painel preservada");
     assert.ok(!s.history.some((m) => m.agentV2));
-    const [t] = await trace(phone);
-    assert.ok(t.notes.some((n) => /assumiu durante a geração/.test(n)));
   });
 });
 

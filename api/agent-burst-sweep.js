@@ -49,9 +49,10 @@ import {
   detectExplicitHumanRequest,
   planConversationalTurnV2,
   applyConversationalTurnV2,
+  loadPendingTurnMediaV2,
 } from "./webhook.js";
 import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
-import { ownershipFingerprint } from "../lib/agent/v2/attendance.js";
+import { ownershipFingerprint, deriveAttendanceState, publicReplyAllowed } from "../lib/agent/v2/attendance.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
 import { cycleClientTexts } from "../lib/agent/v2/context.js";
 
@@ -82,9 +83,17 @@ async function closeBurst(redis, phone, now) {
     if (fresh.dueAt > now) return { kind: "not_due" }; // uma mensagem nova estendeu o turno
 
     const session = await loadSession(phone);
-    if (session.handoffDone) {
+    // V2: turno agrupado de conversa já encaminhada (aguardando a equipe) — vale
+    // enquanto a IA ainda pode falar; se um atendente assumiu, vira irrelevante.
+    const postHandoffTurn = Boolean(fresh.postHandoff) && session.handoffDone && isConversationalV2Enabled() &&
+      publicReplyAllowed(deriveAttendanceState(session).state);
+    if (session.handoffDone && !postHandoffTurn) {
       await clearBurst(redis, phone); // virou irrelevante (humano assumiu / PJ instantâneo)
       return { kind: "already_handled" };
+    }
+    if (postHandoffTurn && now - fresh.dueAt > STALE_BURST_MS) {
+      await clearBurst(redis, phone); // já está na fila da equipe: só descarta a resposta tardia
+      return { kind: "stale_to_human" };
     }
 
     // Cron parado: não responde tarde com contexto velho; a conversa vai para a fila humana.
@@ -101,7 +110,7 @@ async function closeBurst(redis, phone, now) {
 
     if (isConversationalV2Enabled()) {
       // V2: o contexto é montado a partir desta mesma sessão, fora do lock (fase 2).
-      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session };
+      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session, postHandoff: postHandoffTurn };
     }
 
     const prep = await prepareAgentCall(phone, session, {});
@@ -182,7 +191,9 @@ async function closeBurst(redis, phone, now) {
  * mensagem nova ou se um atendente assumiu durante a chamada.
  */
 async function closeBurstV2(redis, phone, plan) {
-  const v2 = await planConversationalTurnV2(phone, plan.session, {});
+  // Todas as fotos/PDFs do turno vão juntas com o texto (fora do lock, como a chamada ao modelo).
+  const { mediaPayload, mediaReadable, mediaRefs } = await loadPendingTurnMediaV2(plan.session);
+  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs });
   if (v2.error) {
     const attempts = await recordBurstAttempt(redis, phone);
     console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${v2.error.message}`);
@@ -192,7 +203,7 @@ async function closeBurstV2(redis, phone, plan) {
     const rec = await getBurstRecord(redis, phone);
     if (!rec) return { discarded: "burst_gone" };
     const session = await loadSession(phone);
-    if (session.handoffDone && !v2.error) {
+    if (session.handoffDone && !v2.error && !plan.postHandoff) {
       await clearBurst(redis, phone);
       return { discarded: "already_handled" };
     }
