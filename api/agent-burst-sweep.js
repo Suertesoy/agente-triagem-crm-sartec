@@ -47,7 +47,11 @@ import {
   commitHandoff,
   pendingUserTurn,
   detectExplicitHumanRequest,
+  planConversationalTurnV2,
+  applyConversationalTurnV2,
 } from "./webhook.js";
+import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
+import { ownershipFingerprint } from "../lib/agent/v2/attendance.js";
 
 // Turno que ficou pendente além disso (cron parado) não recebe resposta tardia
 // com contexto velho: vai direto para a fila humana.
@@ -93,6 +97,11 @@ async function closeBurst(redis, phone, now) {
       return { kind: "stale_to_human" };
     }
 
+    if (isConversationalV2Enabled()) {
+      // V2: o contexto é montado a partir desta mesma sessão, fora do lock (fase 2).
+      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session };
+    }
+
     const prep = await prepareAgentCall(phone, session, {});
     if (!prep.messages) {
       await clearBurst(redis, phone);
@@ -107,6 +116,7 @@ async function closeBurst(redis, phone, now) {
       attempts: fresh.attempts || 0,
     };
   });
+  if (plan.kind === "run_v2") return closeBurstV2(redis, phone, plan);
   if (plan.kind !== "run") return plan.kind;
 
   // ── Fase 2 (sem lock): modelo ──────────────────────────────────────────────
@@ -162,6 +172,43 @@ async function closeBurst(redis, phone, now) {
   // ── Envio (sem lock) ──────────────────────────────────────────────────────
   if (applied.reply) await dispatchAgentReply(phone, applied.reply);
   return "processed";
+}
+
+/**
+ * Fechamento do turno no agente conversacional V2: modelo FORA do lock; ações,
+ * verificação e gravação DENTRO do lock, descartando o resultado se chegou
+ * mensagem nova ou se um atendente assumiu durante a chamada.
+ */
+async function closeBurstV2(redis, phone, plan) {
+  const v2 = await planConversationalTurnV2(phone, plan.session, {});
+  if (v2.error) {
+    const attempts = await recordBurstAttempt(redis, phone);
+    console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${v2.error.message}`);
+    if (attempts < MAX_ATTEMPTS) return "retry";
+  }
+  const applied = await withSessionLock(redis, phone, async () => {
+    const rec = await getBurstRecord(redis, phone);
+    if (!rec) return { discarded: "burst_gone" };
+    const session = await loadSession(phone);
+    if (session.handoffDone && !v2.error) {
+      await clearBurst(redis, phone);
+      return { discarded: "already_handled" };
+    }
+    if (rec.generation !== plan.generation || session.history.length !== plan.histLen) return { discarded: "stale_result" };
+    if (ownershipFingerprint(session) !== v2.startedFingerprint) {
+      await clearBurst(redis, phone);
+      return { discarded: "ownership_changed" };
+    }
+    const reply = await applyConversationalTurnV2(phone, session, v2);
+    await clearBurst(redis, phone);
+    return { reply };
+  });
+  if (applied.discarded) {
+    console.log(`[BurstSweep] ↩️ resultado V2 descartado +${phone}: ${applied.discarded}`);
+    return "discarded";
+  }
+  if (applied.reply) await dispatchAgentReply(phone, applied.reply);
+  return v2.error ? "escalated" : "processed";
 }
 
 /**

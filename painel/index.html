@@ -957,6 +957,7 @@
     }
     .dt-lista      { background: #dbeafe; color: #1d4ed8; }
     .dt-cotacao_pj { background: #ede9fe; color: #6d28d9; }
+    .dt-fornecedor { background: #ecfeff; color: #0e7490; }
     .dt-xerox      { background: #ffedd5; color: #c2410c; }
     .dt-produto    { background: #dcfce7; color: #15803d; }
     .dt-duvida     { background: #fef9c3; color: #a16207; }
@@ -5981,6 +5982,7 @@
           <option value="xerox">Xerox/Impressão</option>
           <option value="produto">Produtos</option>
           <option value="duvida">Dúvida</option>
+          <option value="fornecedor">Fornecedor</option>
           <option value="outro">Outro</option>
         </select>
       </div>
@@ -6684,6 +6686,7 @@ const DEFAULT_CATEGORIES = {
   xerox:      "Xerox/Impressão",
   produto:    "Produtos",
   duvida:     "Dúvida",
+  fornecedor: "Fornecedor",
   outro:      "Outro",
 };
 
@@ -6973,7 +6976,7 @@ async function copyContactValue(button) {
 
 function demandClass(t) {
   return { lista:"dt-lista", cotacao_pj:"dt-cotacao_pj", xerox:"dt-xerox",
-           produto:"dt-produto", duvida:"dt-duvida" }[t] || "dt-outro";
+           produto:"dt-produto", duvida:"dt-duvida", fornecedor:"dt-fornecedor" }[t] || "dt-outro";
 }
 function demandLabel(t) {
   const cats = getCategories();
@@ -7834,6 +7837,7 @@ function renderDemands(demandsData) {
     xerox: "Xerox",
     produto: "Produto",
     duvida: "Dúvida",
+    fornecedor: "Fornecedor",
     outro: "Outro"
   };
   const demands = Object.keys(labelsMap).map(key => ({

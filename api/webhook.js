@@ -33,6 +33,13 @@ import {
 import { persistSession, persistContact } from "../lib/crm-shadow-write/persist-session.js";
 import { getReviewConfig, hasRecentReviewRequest } from "../lib/post-sale/review-request.js";
 import { applyReviewDeliveryStatus } from "../lib/post-sale/review-service.js";
+// Agente conversacional V2 (atrás da flag AGENT_CONVERSATIONAL_V2 — desligada = fluxo anterior)
+import { isConversationalV2Enabled, getV2Model, getV2Effort, traceContextEnabled } from "../lib/agent/v2/config.js";
+import { decideTurn, applyPolicy, finalizeReply, summarizeCalls } from "../lib/agent/v2/engine.js";
+import {
+  deriveAttendanceState, publicReplyAllowed, ownershipFingerprint, mergeLiveOwnership,
+} from "../lib/agent/v2/attendance.js";
+import { PROMPT_VERSION as V2_PROMPT_VERSION } from "../lib/agent/v2/prompt.js";
 
 // ============================================================
 // REDIS
@@ -506,12 +513,13 @@ async function persistHandoff(phone, session) {
 
 // Dados derivados do cartão (tipo de demanda, PJ por sinais, título).
 function enrichHandoffCard(session) {
-  if (!session.demandType || session.demandType === "outro") {
+  if ((!session.demandType || session.demandType === "outro") && session.contactCategory !== "fornecedor") {
     session.demandType = inferDemandType(session.history);
   }
 
-  // Se clientType ainda não definido, varre histórico completo do cliente em busca de sinais PJ
-  if (!session.clientType) {
+  // Se clientType ainda não definido, varre histórico completo do cliente em busca de sinais PJ.
+  // Fornecedor (agente V2) é categoria própria, independente de PF/PJ: palavras como "compras" não o tornam PJ.
+  if (!session.clientType && session.contactCategory !== "fornecedor") {
     const allUserText = session.history
       .filter((m) => m.role === "user" && typeof m.content === "string")
       .map((m) => m.content).join(" ");
@@ -885,6 +893,7 @@ function generateCardTitle(session) {
     xerox:      "Xerox/Impressão",
     produto:    "Produtos",
     duvida:     "Dúvida",
+    fornecedor: "Fornecedor",
     outro:      "Pedido",
   };
 
@@ -984,6 +993,9 @@ function addMessage(session, role, content, meta = {}) {
   if (meta.messageType)             item.messageType              = meta.messageType;
   if (meta.templateType)            item.templateType             = meta.templateType;
   if (meta.buttonId)                item.buttonId                 = meta.buttonId;
+  // Agente V2: marca a resposta escrita pela IA (origem auditável e alvo da supressão por corrida).
+  if (meta.agentV2)                 item.agentV2                  = true;
+  if (meta.agentModel)              item.agentModel               = meta.agentModel;
   if (meta.mediaType)               item.mediaType               = meta.mediaType;
   if (meta.mediaMimeType)           item.mediaMimeType           = meta.mediaMimeType;
   // R2: salvar storage key em vez de base64 — guarda tamanho mas nunca o binário
@@ -1050,6 +1062,16 @@ const PF_GREETING_MSG =
  * (cadastro, CNPJ obrigatório, razão social, desconto/boleto espontâneos).
  */
 async function handlePjInstantHandoff(session, phone) {
+  if (isConversationalV2Enabled()) {
+    // V2: o encaminhamento PJ continua imediato e é GRAVADO antes; a mensagem é escrita pela IA
+    // sabendo disso (sem pedir lista/CNPJ por padrão).
+    session.clientType = "pj";
+    if (!session.demandType) session.demandType = "cotacao_pj";
+    await commitHandoff(phone, session, { reason: "pj", trigger: "pj_instant", noMessage: true });
+    return runConversationalTurnV2(phone, session, {
+      events: ["o cliente se identificou como Pessoa jurídica e o sistema encaminhou para a equipe de empresas"],
+    });
+  }
   let msg = PJ_HANDOFF_MSG;
   try {
     const _lunch = await getPjLunchMode();
@@ -1113,6 +1135,12 @@ function pendingUserTurn(session) {
  */
 async function handlePfGreeting(session, phone) {
   session.clientType = "pf";
+  if (isConversationalV2Enabled()) {
+    // V2: a IA responde ao que o cliente já pediu (antes do clique) ou faz a abertura — sem saudação fixa.
+    const pending = pendingUserTurn(session);
+    if (pending.hasMedia || isSubstantiveText(pending.text)) markTriageVisible(session);
+    return runConversationalTurnV2(phone, session, { events: ["o cliente se identificou como Pessoa física"] });
+  }
 
   const pending = pendingUserTurn(session);
   if (pending.hasMedia || isSubstantiveText(pending.text)) {
@@ -1165,6 +1193,24 @@ const DEFER_TO_NORMAL_FLOW = Symbol("defer-to-normal-flow");
  */
 async function classifyPfPjAndRespond(session, phone, textToCheck, contentForHistory, meta) {
   if (session.clientType || session.handoffDone) return DEFER_TO_NORMAL_FLOW;
+
+  if (isConversationalV2Enabled()) {
+    // V2: os botões PF/PJ (componente interativo) só aparecem quando a mensagem ainda não diz o que a
+    // pessoa quer (cumprimento, vazio). Se ela já disse — inclusive "sou fornecedor" —, a IA atende e
+    // descobre PF/PJ pela conversa; nenhuma palavra solta ("compras", "empresa") define o perfil sozinha.
+    try {
+      const _raw = await getRedis().get(`sartec:contact:${phone}`);
+      const _ct = _raw ? JSON.parse(_raw)?.clientType : null;
+      if (_ct === "pf" || _ct === "pj") return DEFER_TO_NORMAL_FLOW; // contato conhecido: a IA vê o perfil anterior no contexto
+    } catch { /* segue */ }
+    const substantive = isSubstantiveText(textToCheck) || Array.isArray(contentForHistory);
+    if (substantive || session.pfPjPromptSent) return DEFER_TO_NORMAL_FLOW;
+    addMessage(session, "user", contentForHistory, meta);
+    session.pfPjPromptSent = true;
+    const greetRef = addMessage(session, "assistant", PF_PJ_BUTTONS_TEXT, { messageType: "interactive_buttons" });
+    await saveSession(phone, session);
+    return { interactiveButtons: true, historyRef: greetRef };
+  }
 
   let resolvedType = null;
   if (detectPJSignals(textToCheck)) {
@@ -1354,6 +1400,10 @@ function getMessages(session) {
 }
 
 function shouldRespond(session, text) {
+  // V2: quem decide é o estado real do atendimento. Com atendente conduzindo,
+  // nada é gerado; nos demais estados a IA lê o turno e decide falar ou calar
+  // (applyPolicy limita respostas enquanto aguarda a equipe).
+  if (isConversationalV2Enabled()) return publicReplyAllowed(deriveAttendanceState(session).state);
   if (!session.handoffDone) return true;
 
   // PJ pós-handoff fica em silêncio total — o agente sai da frente completamente,
@@ -1434,6 +1484,13 @@ async function handleResolvedReturn(phone, session, { text = "", hasMedia = fals
       || (reviewComplaint ? { reason: "reclamacao", priority: "normal" } : null);
     const reason = trigger?.reason || "retorno";
     console.log(`[Agente] 🆕 Retorno pós-resolução (${reason}) — encaminhando ao humano +${phone}`);
+    if (isConversationalV2Enabled()) {
+      // V2: a garantia continua (encaminhamento gravado antes); a mensagem é da IA, com o contexto do retorno.
+      await commitHandoff(phone, session, { reason, priority: trigger?.priority || "normal", trigger: "return_after_resolve", noMessage: true });
+      return runConversationalTurnV2(phone, session, {
+        events: [`o cliente voltou depois de um atendimento resolvido e o sistema reabriu e encaminhou para a equipe (motivo: ${reason})`],
+      });
+    }
     return commitHandoff(phone, session, {
       reason,
       priority: trigger?.priority || "normal",
@@ -2021,6 +2078,8 @@ function resumeTriageIfIncomplete(session) {
 const NOT_RETURNING = Symbol("not-returning");
 
 async function tryReturningGreeting(phone, session, { text, userContent, meta, now, resolvedMode = null }) {
+  // V2: cliente recorrente é tratado pela IA, que recebe o resumo dos ciclos anteriores.
+  if (isConversationalV2Enabled()) return NOT_RETURNING;
   if (session.handoffDone || !isGreetingOnly(text)) return NOT_RETURNING;
 
   let contactClientType = null;
@@ -2223,7 +2282,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
     addMessage(session, "user", _silContent, meta);
 
     // PJ Almoço — auto-resposta única para PJ já triado em silêncio pós-handoff
-    if (session.clientType === "pj" && session.status !== "resolvido") {
+    if (!isConversationalV2Enabled() && session.clientType === "pj" && session.status !== "resolvido") {
       try {
         const _lunchSt = await getPjLunchMode();
         if (_lunchSt.enabled && session.pjLunchAutoReplySentFor !== _lunchSt.updatedAt) {
@@ -2263,7 +2322,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
 
   // ── Detecta saudação fragmentada quando agente já perguntou PF/PJ ──────────
   // Evita repetir a pergunta inteira quando cliente manda "Boa noite" após "Olá"
-  if (!session.clientType && !session.handoffDone && !mediaPayload) {
+  if (!isConversationalV2Enabled() && !session.clientType && !session.handoffDone && !mediaPayload) {
     const _fragGreetRE = /^(oi+|ol[aá]|hey|hi|bom\s+dia|boa\s+tarde|boa\s+noite|boas|tudo\s+bem|td\s+bem|e\s+a[íi]|eae|opa|hello)[\s!.,?]*$/i;
     if (_fragGreetRE.test(textToCheck.trim())) {
       const lastAsst = session.history.slice().reverse()
@@ -2547,7 +2606,226 @@ function hasEarlierSubstantiveUserText(session) {
  * burst), a heurística de lista escolar usa apenas o texto da última
  * mensagem do cliente (sem reprocessar imagem/PDF via IA nesta chamada).
  */
+// ============================================================
+// AGENTE CONVERSACIONAL V2 (flag AGENT_CONVERSATIONAL_V2)
+//
+// A IA compreende o turno e REDIGE a resposta; o código executa a ação pedida,
+// confirma a gravação, verifica a resposta contra fatos oficiais e ações
+// executadas (lib/agent/v2/guard.js) e só então devolve o texto para envio.
+// Planejar (contexto + modelo) e aplicar (ações + verificação + gravação) são
+// separados para o fechamento de rajadas chamar o modelo fora do lock.
+// ============================================================
+
+const AGENT_V2_TRACE_TTL = 7 * 24 * 60 * 60;
+const AGENT_V2_TRACE_MAX = 30;
+
+function v2MediaFor(mediaPayload) {
+  if (!mediaPayload?.base64) return null;
+  return { kind: mediaPayload.mimeType === "application/pdf" ? "document" : "image", mimeType: mediaPayload.mimeType, base64: mediaPayload.base64 };
+}
+
+function attendantNamesOf(session) {
+  const names = new Set();
+  for (const m of session.history || []) if (m.role === "assistant" && m.sentByHuman && m.attendantName) names.add(m.attendantName);
+  if (session.activeAttendant?.name) names.add(session.activeAttendant.name);
+  return [...names];
+}
+
+async function writeAgentV2Trace(phone, entry) {
+  try {
+    const key = `sartec:agentv2:trace:${phone}`;
+    const r = getRedis();
+    await r.lpush(key, JSON.stringify(entry));
+    await r.ltrim(key, 0, AGENT_V2_TRACE_MAX - 1);
+    await r.expire(key, AGENT_V2_TRACE_TTL);
+  } catch (e) { console.error(`[AgentV2] ⚠️ trace não gravado: ${e.message}`); }
+}
+
+/** Passo 1 (pode rodar fora do lock): contexto + modelo. events = ações do sistema já executadas neste turno. */
+async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, now = new Date(), client = anthropic } = {}) {
+  const attendance = deriveAttendanceState(session, now);
+  let contact = null;
+  try { const raw = await getRedis().get(`sartec:contact:${phone}`); contact = raw ? JSON.parse(raw) : null; } catch { /* sem contato */ }
+  let pjLunch = false;
+  try { pjLunch = Boolean((await getPjLunchMode()).enabled); } catch { /* assume fora do almoço */ }
+  const model = getV2Model();
+  const effort = getV2Effort();
+  const base = {
+    attendance, model, effort, events, mediaReadable, mediaPayload, startedFingerprint: ownershipFingerprint(session),
+    // Diagnóstico/simulador: o estado exato que o modelo viu (permite repetir o turno com outro modelo).
+    sessionSnapshot: traceContextEnabled() ? structuredClone(session) : undefined,
+  };
+  if (!publicReplyAllowed(attendance.state)) return { ...base, skipped: "atendente_conduzindo" };
+  try {
+    const out = await decideTurn({ client, model, effort, session, now, attendance, events, contact, pjLunch, media: v2MediaFor(mediaPayload), mediaReadable });
+    return { ...base, ...out };
+  } catch (err) {
+    return { ...base, error: err };
+  }
+}
+
+/** Passo 2 (SEMPRE sob o lock da sessão): ações, verificação, gravação. Devolve a resposta a enviar ou null. */
+async function applyConversationalTurnV2(phone, session, plan, { now = new Date(), client = anthropic } = {}) {
+  const { context, decision, model, effort, attendance, mediaReadable, events } = plan;
+  const calls = [...(plan.calls || [])];
+  const trace = {
+    at: now.toISOString(), model, effort, promptVersion: V2_PROMPT_VERSION, attendance: attendance?.state, events,
+    decision: null, action: null, responder: false, reply: null, guard: [], revised: 0, fallback: null, notes: [],
+  };
+  const done = async (reply) => {
+    trace.usage = summarizeCalls(calls);
+    trace.calls = calls.map((c) => ({ latencyMs: c.latencyMs, usage: c.usage, cost: c.cost, stopReason: c.stopReason, thinkingChars: c.thinkingChars }));
+    if (traceContextEnabled() && context) trace.context = context.contextText;
+    if (traceContextEnabled() && plan.sessionSnapshot) trace.sessionAtTurn = plan.sessionSnapshot;
+    await writeAgentV2Trace(phone, trace);
+    const u = trace.usage;
+    console.log(`[AgentV2] ${phoneRef(phone)} ${model} estado=${trace.attendance} ação=${trace.action?.type || "-"} resposta=${reply ? "sim" : "não"} ` +
+      `${u.input}in/${u.output}out cacheR=${u.cacheRead} cacheW=${u.cacheWrite} ${u.latencyMs}ms US$${u.cost.toFixed(5)}${trace.fallback ? ` fallback=${trace.fallback}` : ""}`);
+    return reply;
+  };
+
+  // Posse gravada pelo painel (sem lock) durante a geração: preserva antes de qualquer escrita.
+  try {
+    const rawLive = await getRedis().get(`sartec:${phone}`);
+    if (mergeLiveOwnership(session, rawLive ? JSON.parse(rawLive) : null)) trace.notes.push("posse atualizada pelo painel durante a geração");
+  } catch { /* segue */ }
+
+  if (plan.skipped) {
+    trace.notes.push(`silêncio: ${plan.skipped}`);
+    await saveSession(phone, session);
+    return done(null);
+  }
+  if (plan.error || !decision) {
+    // Falha da IA (API indisponível, sem crédito, sem ferramenta): fallback técnico, nunca o caminho normal.
+    trace.fallback = plan.error ? "api_indisponivel" : "sem_decisao";
+    trace.notes.push(String(plan.error?.message || "modelo não usou a ferramenta").slice(0, 160));
+    if (session.handoffDone) { await saveSession(phone, session); return done(null); }
+    const r = await commitHandoff(phone, session, { reason: "erro_tecnico", trigger: plan.error ? "agent_v2_unavailable" : "agent_v2_no_decision" });
+    trace.action = { type: "handoff", reason: "erro_tecnico", source: "fallback" };
+    trace.reply = outgoingReplyText(r);
+    return done(r);
+  }
+  trace.decision = { ...decision, resposta: undefined };
+
+  // Conhecimento → sessão (a IA lê; o código grava).
+  if (!session.clientType && (decision.perfil === "pf" || decision.perfil === "pj")) session.clientType = decision.perfil;
+  if (decision.categoria === "fornecedor") { session.contactCategory = "fornecedor"; session.demandType = "fornecedor"; }
+  if (decision.resumo_interno) session.agentSummary = decision.resumo_interno.slice(0, 200);
+  if (decision.itens.length) session.agentItems = decision.itens.slice(0, 12);
+
+  const policy = applyPolicy({ decision, session, attendance, pendingText: context.pendingText, now, mediaReadable });
+  trace.notes.push(...policy.notes);
+  trace.action = policy.action;
+
+  // Ação ANTES da resposta: o texto só sai se a ação que ele afirma estiver gravada.
+  const alreadyHandedOff = Boolean(session.handoffDone);
+  let handoffExecuted = false;
+  if (policy.action.type === "handoff") {
+    delete session.outOfScopeOnly;
+    await commitHandoff(phone, session, {
+      reason: policy.action.reason, priority: policy.action.priority, trigger: `agent_v2_${policy.action.source}`,
+      summary: decision.resumo_interno, items: decision.itens, noMessage: true,
+    });
+    handoffExecuted = true;
+  } else if (policy.action.type === "attention") {
+    if (session.handoffPriority !== "alta") {
+      session.handoffPriority = "alta";
+      if (session.handoff) session.handoff.priority = "alta";
+      recordEvent(session, "priority_raised", { actor: ACTORS.agent(), reason: policy.action.reason });
+    }
+    recordEvent(session, "attention_requested", { actor: ACTORS.agent(), reason: policy.action.reason });
+  }
+  if (decision.intencao === "fora_do_escopo" && !session.handoffDone) {
+    if (!session.returning) { session.triageVisible = false; session.outOfScopeOnly = true; }
+  } else {
+    delete session.outOfScopeOnly;
+  }
+  // Lista escolar: mesma extração estruturada interna do fluxo anterior (não altera a resposta).
+  await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: plan.mediaPayload || null }, { persist: false });
+
+  // Resposta: o mesmo núcleo do simulador e da comparação (engine.finalizeReply).
+  const fin = await finalizeReply({
+    client, model, effort, context, decision, policy, handoffExecuted, alreadyHandedOff,
+    attendantNames: attendantNamesOf(session), mediaReadable,
+  });
+  calls.push(...fin.calls);
+  trace.revised = fin.revised;
+  trace.guard = fin.guard;
+  if (fin.fallback) trace.fallback = fin.fallback;
+  if (fin.needsSafetyHandoff) {
+    // Sem resposta válida e sem encaminhamento: grava o encaminhamento para o literal ser verdadeiro.
+    await commitHandoff(phone, session, { reason: "outro", trigger: "agent_v2_guard_fallback", summary: decision.resumo_interno, noMessage: true });
+  }
+  let replyText = fin.replyText;
+  // Corrida com o painel: a posse é gravada sem lock. Relê, preserva e, se alguém
+  // assumiu durante a geração, a resposta não sai.
+  try {
+    const rawLive = await getRedis().get(`sartec:${phone}`);
+    mergeLiveOwnership(session, rawLive ? JSON.parse(rawLive) : null);
+  } catch { /* sem leitura: segue com o que tem; a verificação no envio ainda roda */ }
+  if (replyText && (ownershipFingerprint(session) !== plan.startedFingerprint ||
+      !publicReplyAllowed(deriveAttendanceState(session, now).state))) {
+    trace.notes.push("resposta descartada: atendente assumiu durante a geração");
+    trace.suppressed = replyText;
+    replyText = null;
+  }
+  trace.responder = Boolean(replyText);
+
+  if (!replyText) {
+    await saveSession(phone, session);
+    return done(null);
+  }
+  const replyRef = addMessage(session, "assistant", replyText, { noHandoffDetect: true, agentV2: true, agentModel: model });
+  session.lastAgentV2ReplyAt = now.toISOString();
+  await saveSession(phone, session);
+  trace.reply = replyText;
+  const reply = outgoingReply(replyText, replyRef);
+  reply.v2Fingerprint = ownershipFingerprint(session);
+  return done(reply);
+}
+
+/** Turno completo sob o lock (webhook). */
+async function runConversationalTurnV2(phone, session, opts = {}) {
+  const plan = await planConversationalTurnV2(phone, session, opts);
+  return applyConversationalTurnV2(phone, session, plan, opts);
+}
+
+/**
+ * Última verificação antes de enviar uma resposta do V2 (fora do lock): se um
+ * atendente assumiu durante a geração, a resposta NÃO sai e fica registrada
+ * como nota interna.
+ */
+async function confirmV2SendAllowed(to, reply) {
+  try {
+    const session = await loadSession(to);
+    const state = deriveAttendanceState(session).state;
+    if (ownershipFingerprint(session) === reply.v2Fingerprint && publicReplyAllowed(state)) return true;
+    await withSessionLock(getRedis(), to, async () => {
+      const s = await loadSession(to);
+      const ref = reply.historyRef;
+      const entry = ref ? s.history?.[ref.historyIndex] : null;
+      if (entry && entry.createdAt === ref.createdAt && entry.agentV2) {
+        s.history[ref.historyIndex] = {
+          role: "system", messageType: "internal_note", origin: "agent_v2", agentV2Suppressed: true,
+          content: "[Resposta automática não enviada: um atendente assumiu a conversa enquanto ela era gerada]",
+          suppressedText: entry.content, createdAt: entry.createdAt,
+        };
+        await saveSession(to, s);
+      }
+    });
+    console.log(`[AgentV2] ⛔ envio cancelado — atendente assumiu durante a geração ${phoneRef(to)}`);
+    logEventNow(to, "agent_v2_reply_suppressed", { reason: "ownership_changed" });
+    return false;
+  } catch (e) {
+    console.error(`[AgentV2] ⚠️ verificação de posse falhou (${e.message}) — envio cancelado por segurança`);
+    return false;
+  }
+}
+
 async function runAgentCompletion(phone, session, opts = {}) {
+  if (isConversationalV2Enabled()) {
+    return runConversationalTurnV2(phone, session, { mediaPayload: opts.mediaPayload || null, events: opts.v2Events || [] });
+  }
   const { textToCheck = null, mediaPayload = null, resolvedMode = null } = opts;
   const prep = await prepareAgentCall(phone, session, { textToCheck, resolvedMode });
   if (!prep.messages) return null;
@@ -3140,7 +3418,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
                 addMessage(session, "user", "[áudio]", _audioMeta);
 
                 // PJ Almoço — auto-resposta única para PJ já triado
-                if (session.clientType === "pj" && session.status !== "resolvido") {
+                if (!isConversationalV2Enabled() && session.clientType === "pj" && session.status !== "resolvido") {
                   try {
                     const _audioLunch = await getPjLunchMode();
                     if (_audioLunch.enabled && session.pjLunchAutoReplySentFor !== _audioLunch.updatedAt) {
@@ -3716,6 +3994,7 @@ async function sendWhatsAppMessage(to, messageFields, historyRef) {
 }
 
 async function sendTextMessage(to, text) {
+  if (text && typeof text === "object" && text.v2Fingerprint && !(await confirmV2SendAllowed(to, text))) return;
   const body = outgoingReplyText(text);
   return sendWhatsAppMessage(
     to,
@@ -3777,4 +4056,6 @@ export {
   runAgentCompletion, prepareAgentCall, requestAgentDecision, applyAgentDecision,
   pendingUserTurn, commitHandoff, recoverFromAgentError, HandoffPersistError,
   detectExplicitHumanRequest,
+  // agente conversacional V2
+  planConversationalTurnV2, applyConversationalTurnV2,
 };

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulador — agente V2 Sartec</title>
+<style>
+  :root { --bg:#f4f5f7; --panel:#fff; --line:#e3e6ea; --text:#1d2430; --muted:#6b7480; --navy:#1f3a68; --accent:#2563eb; --client:#dcf8c6; --bot:#fff; --human:#e8f0fe; --sys:#fff7e0; --shadow:#f1f1f1; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--text); background:var(--bg); height:100vh; display:grid; grid-template-columns: 280px 1fr 420px; }
+  aside, main, section { overflow:auto; }
+  aside { background:var(--panel); border-right:1px solid var(--line); padding:14px; }
+  section { background:var(--panel); border-left:1px solid var(--line); padding:14px; }
+  h1 { font-size:15px; margin:0 0 4px; } h2 { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:18px 0 8px; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px; background:#eef2ff; color:var(--navy); }
+  .badge.warn { background:#fff4e5; color:#9a5b00; }
+  button, select, input, textarea { font:inherit; }
+  button { border:1px solid var(--line); background:#fff; border-radius:8px; padding:6px 10px; cursor:pointer; text-align:left; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--navy); color:#fff; border-color:var(--navy); }
+  .stack > * { display:block; width:100%; margin-bottom:6px; }
+  .row { display:flex; gap:6px; } .row > * { flex:1; }
+  label.check { display:flex; gap:8px; align-items:center; font-size:13px; }
+  main { display:flex; flex-direction:column; }
+  #chat { flex:1; overflow:auto; padding:18px 22px; }
+  .msg { max-width:72%; margin:6px 0; padding:8px 11px; border-radius:10px; white-space:pre-wrap; box-shadow:0 1px 0 rgba(0,0,0,.05); }
+  .cliente { background:var(--client); margin-left:auto; }
+  .assistente { background:var(--bot); border:1px solid var(--line); }
+  .atendente { background:var(--human); border:1px solid #c9d8f5; }
+  .sistema, .template { background:var(--sys); font-size:12px; color:#6b5200; max-width:90%; margin-left:auto; margin-right:auto; }
+  .meta { font-size:11px; color:var(--muted); margin-bottom:2px; }
+  .pair { display:flex; gap:10px; align-items:flex-start; }
+  .pair .msg { max-width:48%; }
+  .shadow { background:var(--shadow); border:1px dashed #c4c8ce; }
+  .note { font-size:12px; color:var(--muted); text-align:center; margin:4px 0; }
+  form#composer { display:flex; gap:8px; padding:12px; border-top:1px solid var(--line); background:var(--panel); }
+  form#composer textarea { flex:1; resize:none; height:44px; border:1px solid var(--line); border-radius:10px; padding:10px; }
+  dl { margin:0; display:grid; grid-template-columns: 110px 1fr; gap:4px 10px; font-size:13px; }
+  dt { color:var(--muted); } dd { margin:0; word-break:break-word; }
+  pre { background:#0f172a; color:#e2e8f0; padding:10px; border-radius:8px; font-size:11.5px; white-space:pre-wrap; max-height:360px; overflow:auto; }
+  details { margin:6px 0; } summary { cursor:pointer; color:var(--navy); font-weight:600; }
+  .kpi { display:grid; grid-template-columns: repeat(3, 1fr); gap:6px; }
+  .kpi div { background:var(--bg); border-radius:8px; padding:6px 8px; } .kpi b { display:block; font-size:15px; }
+  .ok { color:#0a7a3e; } .bad { color:#b42318; }
+  .empty { color:var(--muted); padding:40px; text-align:center; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Agente V2 · simulador</h1>
+  <div id="mode" class="badge">carregando…</div>
+
+  <h2>Nova conversa</h2>
+  <div id="presets" class="stack"></div>
+
+  <h2>Modelo</h2>
+  <select id="model" class="stack" style="width:100%"></select>
+  <label class="check" style="margin-top:8px"><input type="checkbox" id="compare"> Comparar com o outro modelo (mesmo turno, sem gravar)</label>
+
+  <h2>Cliente</h2>
+  <div class="row"><button id="btnPF">Clicar “Pessoa física”</button><button id="btnPJ">Clicar “Pessoa jurídica”</button></div>
+
+  <h2>Atendente</h2>
+  <input id="attName" value="Ana" style="width:100%;margin-bottom:6px;padding:6px;border:1px solid var(--line);border-radius:8px" placeholder="nome do atendente">
+  <div class="stack">
+    <button id="attOpen">Abrir a conversa no painel (assumir)</button>
+    <button id="attClose">Fechar a conversa no painel</button>
+    <button id="attSay">Responder como atendente…</button>
+    <button id="resolve">Resolver atendimento</button>
+  </div>
+
+  <h2>Relógio</h2>
+  <div class="row"><button data-min="10">+10 min</button><button data-min="60">+1 h</button><button data-min="480">+8 h</button><button data-min="2880">+2 dias</button></div>
+  <p class="note">Avança o tempo da conversa (posse expirada, retorno após resolução…).</p>
+</aside>
+
+<main>
+  <div id="chat"><div class="empty">Escolha um tipo de conversa à esquerda para começar.</div></div>
+  <form id="composer">
+    <textarea id="text" placeholder="Mensagem do cliente (Enter envia, Shift+Enter quebra linha)"></textarea>
+    <button class="primary" type="submit">Enviar</button>
+  </form>
+</main>
+
+<section>
+  <h2 style="margin-top:0">Estado</h2>
+  <dl id="state"><dt>—</dt><dd></dd></dl>
+  <h2>Último turno da IA</h2>
+  <div id="turn" class="note">—</div>
+  <h2>Consumo da conversa</h2>
+  <div id="totals" class="kpi"></div>
+</section>
+
+<script>
+let phone = null, info = null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const money = (v) => "US$ " + (v || 0).toFixed(5);
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function init() {
+  info = await api("/api/info");
+  $("mode").textContent = info.fakeModel ? "ENSAIO · modelo falso (sem custo, sem valor de qualidade)" : "modelos reais";
+  $("mode").className = "badge" + (info.fakeModel ? " warn" : "");
+  $("model").innerHTML = info.models.map((m) => `<option ${m === info.model ? "selected" : ""}>${m}</option>`).join("");
+  $("presets").innerHTML = Object.entries(info.presets).map(([k, v]) => `<button data-preset="${k}">${esc(v)}</button>`).join("");
+}
+
+function renderChat(estado, last) {
+  const h = estado.historico;
+  const parts = [];
+  for (const m of h) {
+    const who = m.quem === "atendente" ? `Atendente (${esc(m.nome || "")})` : m.quem === "assistente" ? `Assistente${m.modelo ? " · " + esc(m.modelo) : ""}` : m.quem;
+    parts.push(`<div class="msg ${m.quem}"><div class="meta">${who}${m.botoes ? " · botões PF/PJ" : ""}</div>${esc(m.texto)}</div>`);
+  }
+  if (last?.shadow) {
+    const s = last.shadow;
+    const txt = s.error ? `erro: ${s.error}` : s.skipped ? "(silêncio: atendente conduzindo)" : (s.replyText || "(silêncio deliberado)");
+    parts.push(`<div class="pair"><div class="msg shadow"><div class="meta">Outro modelo · ${esc(s.model)} · ${s.usage ? money(s.usage.cost) + " · " + s.usage.latencyMs + " ms" : ""}${s.action ? " · ação: " + esc(s.action.type) + (s.action.reason ? " (" + esc(s.action.reason) + ")" : "") : ""}</div>${esc(txt)}</div></div>`);
+  }
+  if (last && !last.out.length && last.traces.length) parts.push(`<div class="note">Sem resposta automática neste turno: ${esc((last.traces.at(-1).notes || []).join("; ") || "silêncio decidido pela IA")}</div>`);
+  if (last && !last.traces.length && !last.out.length) parts.push(`<div class="note">A IA não foi chamada (atendente conduzindo, agradecimento pós-resolução ou turno em espera).</div>`);
+  $("chat").innerHTML = parts.join("") || '<div class="empty">Conversa vazia — envie a primeira mensagem.</div>';
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+function renderState(e) {
+  const r = e.resumo;
+  $("state").innerHTML = [
+    ["estado", r.estado], ["status", r.status], ["perfil", r.perfil], ["categoria", r.categoria], ["encaminhado", r.encaminhado],
+    ["atendente", r.atendente || "—"], ["card", r.cardTitle], ["resumo", r.resumoInterno], ["itens", (r.itens || []).join("; ") || "—"],
+  ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  const t = e.traces[0];
+  if (!t) { $("turn").innerHTML = '<span class="note">nenhum turno da IA ainda</span>'; }
+  else {
+    const d = t.decision || {};
+    const guard = (t.guard || []).map((g, i) => `${i + 1}ª: ${g.ok ? '<span class="ok">aprovada</span>' : '<span class="bad">recusada</span> — ' + esc(g.violations.map((v) => v.code + " (" + v.detail + ")").join("; "))}`).join("<br>");
+    $("turn").innerHTML = `<dl>
+      <dt>modelo</dt><dd>${esc(t.model)} · esforço ${esc(t.effort)} · prompt ${esc(t.promptVersion)}</dd>
+      <dt>intenção</dt><dd>${esc(d.intencao || "—")} · ${esc(d.categoria || "")} · perfil ${esc(d.perfil || "")}</dd>
+      <dt>sinais</dt><dd>${esc(Object.entries(d.sinais || {}).filter(([, v]) => v).map(([k]) => k).join(", ") || "—")}</dd>
+      <dt>IA pediu</dt><dd>${esc(d.acao || "—")}${d.motivo && d.motivo !== "nenhum" ? " (" + esc(d.motivo) + ")" : ""} · fatos: ${esc((d.fatos_usados || []).join(", ") || "—")}</dd>
+      <dt>ação executada</dt><dd>${esc(t.action?.type || "—")}${t.action?.reason ? " (" + esc(t.action.reason) + ")" : ""} · origem ${esc(t.action?.source || "")}</dd>
+      <dt>regras</dt><dd>${esc((t.notes || []).join("; ") || "—")}</dd>
+      <dt>verificador</dt><dd>${guard || "—"}${t.fallback ? '<br><span class="bad">fallback: ' + esc(t.fallback) + "</span>" : ""}</dd>
+      <dt>consumo</dt><dd>${t.usage.calls} chamada(s) · ${t.usage.input} entrada + ${t.usage.cacheRead} cache lido + ${t.usage.cacheWrite} cache gravado · ${t.usage.output} saída · ${t.usage.latencyMs} ms · ${money(t.usage.cost)}</dd>
+      <dt>resumo interno</dt><dd>${esc(d.resumo_interno || "—")}</dd>
+    </dl>
+    ${t.context ? `<details><summary>Contexto enviado ao modelo</summary><pre>${esc(t.context)}</pre></details>` : ""}`;
+  }
+  const T = e.totals;
+  $("totals").innerHTML = `<div>turnos<b>${T.turns}</b></div><div>custo<b>${money(T.cost)}</b></div><div>latência média<b>${T.turns ? Math.round(T.latencyMs / T.turns) : 0} ms</b></div>
+    <div>entrada<b>${T.input}</b></div><div>cache lido<b>${T.cacheRead}</b></div><div>saída<b>${T.output}</b></div>`;
+}
+
+async function run(path, body) {
+  if (!phone) return alert("Comece uma conversa à esquerda.");
+  document.body.style.cursor = "progress";
+  try {
+    const r = await api(path, { phone, compare: $("compare").checked, ...body });
+    renderChat(r.estado, r.out ? r : null);
+    renderState(r.estado);
+  } catch (e) { alert(e.message); } finally { document.body.style.cursor = ""; }
+}
+
+document.addEventListener("click", async (ev) => {
+  const p = ev.target.closest("[data-preset]");
+  if (p) {
+    const r = await api("/api/conversa", { preset: p.dataset.preset });
+    phone = r.phone; renderChat(r.estado); renderState(r.estado); $("text").value = info.hints?.[p.dataset.preset] || ""; $("text").focus();
+  }
+  const m = ev.target.closest("[data-min]");
+  if (m) run("/api/tempo", { minutes: Number(m.dataset.min) });
+});
+$("model").onchange = async () => { await api("/api/modelo", { model: $("model").value }); };
+$("btnPF").onclick = () => run("/api/botao", { id: "client_type_pf" });
+$("btnPJ").onclick = () => run("/api/botao", { id: "client_type_pj" });
+$("attOpen").onclick = () => run("/api/atendente/abrir", { name: $("attName").value });
+$("attClose").onclick = () => run("/api/atendente/fechar", { name: $("attName").value });
+$("attSay").onclick = () => { const t = prompt("Mensagem do atendente:"); if (t) run("/api/atendente/enviar", { name: $("attName").value, text: t }); };
+$("resolve").onclick = () => run("/api/resolver", {});
+$("composer").onsubmit = (e) => { e.preventDefault(); const t = $("text").value.trim(); if (!t) return; $("text").value = ""; run("/api/cliente", { text: t }); };
+$("text").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("composer").requestSubmit(); } };
+init();
+</script>
+</body>
+</html>
