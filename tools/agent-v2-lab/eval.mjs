@@ -4,12 +4,13 @@
 //   node tools/agent-v2-lab/eval.mjs --estimate            estimativa de custo, SEM chamadas
 //   node tools/agent-v2-lab/eval.mjs --dry-run             ensaio com modelo falso (sem custo)
 //   node tools/agent-v2-lab/eval.mjs --run --max-cost 2    chamadas reais (exige ANTHROPIC_API_KEY)
-// Opções: --models claude-haiku-5-5,claude-sonnet-5-5  --only id1,id2  --judge claude-opus-5-5|none
+// Opções: --models claude-haiku-5-5[,claude-sonnet-5-5]  --only id1,id2  --judge none|claude-opus-5-5
+// Padrão (V2.1.1): só Haiku 5.5, sem juiz. Resultados parciais em partial.jsonl a cada cenário.
 //
 // Saída em tools/agent-v2-lab/out/<data>/: blind.md (respostas lado a lado SEM
 // identificar o modelo), key.json (quem é A/B), results.json e summary.md.
 // A avaliação por outro modelo é COMPLEMENTAR: a revisão humana de blind.md decide.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SCENARIOS } from "./scenarios.mjs";
@@ -18,9 +19,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const flag = (n) => args.includes(n);
 const opt = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
-const MODELS = opt("--models", "claude-haiku-5-5,claude-sonnet-5-5").split(",");
+// V2.1.1: Haiku 5.5 escolhido — padrão só ele; comparação com Sonnet só se pedida.
+const MODELS = opt("--models", "claude-haiku-5-5").split(",");
 const ONLY = opt("--only", "") ? new Set(opt("--only").split(",")) : null;
-const JUDGE = opt("--judge", "claude-opus-5-5");
+const JUDGE = opt("--judge", "none"); // nenhum modelo extra é chamado sem pedido explícito
 const MAX_COST = Number(opt("--max-cost", "2"));
 const scenarios = SCENARIOS.filter((s) => !ONLY || ONLY.has(s.id));
 
@@ -163,6 +165,12 @@ async function main() {
   const { createLab } = await import("./lab.mjs");
   const lab = await createLab({ fakeModel: fake });
   const results = [];
+  // Grava DURANTE a execução: uma interrupção (terminal fechado, teto de custo)
+  // não perde o que já foi pago.
+  const dir = path.join(HERE, "out", new Date().toISOString().replace(/[:.]/g, "-") + (fake ? "-ensaio" : "-real"));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "STATUS.txt"), `iniciado ${new Date().toISOString()} · ${fake ? "ENSAIO (modelo falso)" : "REAL"} · modelos: ${MODELS.join(", ")}
+`);
   let spent = 0;
   for (const s of scenarios) {
     const byModel = {};
@@ -175,6 +183,7 @@ async function main() {
       if (!fake && spent > MAX_COST) { console.log("Teto de custo atingido — interrompendo."); break; }
     }
     results.push({ scenario: s, byModel });
+    appendFileSync(path.join(dir, "partial.jsonl"), JSON.stringify({ id: s.id, byModel }) + String.fromCharCode(10));
     if (!fake && spent > MAX_COST) break;
   }
 
@@ -194,8 +203,6 @@ async function main() {
     }
   }
 
-  const dir = path.join(HERE, "out", new Date().toISOString().replace(/[:.]/g, "-"));
-  mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "key.json"), JSON.stringify(key, null, 2));
   writeFileSync(path.join(dir, "results.json"), JSON.stringify(results.map((r) => ({ id: r.scenario.id, byModel: r.byModel, judge: r.judge })), null, 2));
 
@@ -236,6 +243,7 @@ async function main() {
   }
   summary.push("", `Gasto medido dos agentes: US$ ${spent.toFixed(4)}`);
   writeFileSync(path.join(dir, "summary.md"), summary.join("\n"));
+  appendFileSync(path.join(dir, "STATUS.txt"), `concluído ${new Date().toISOString()} · gasto US$ ${spent.toFixed(4)}\n`);
   console.log(`\nResultados em ${dir}`);
   console.log(summary.join("\n"));
   process.exit(0);

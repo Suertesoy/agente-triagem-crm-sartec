@@ -37,11 +37,13 @@ import { applyReviewDeliveryStatus } from "../lib/post-sale/review-service.js";
 import { isConversationalV2Enabled, getV2Model, getV2Effort, traceContextEnabled } from "../lib/agent/v2/config.js";
 import { decideTurn, applyPolicy, finalizeReply, summarizeCalls } from "../lib/agent/v2/engine.js";
 import {
-  deriveAttendanceState, publicReplyAllowed, ownershipFingerprint, mergeLiveOwnership,
+  deriveAttendanceState, publicReplyAllowed, ownershipFingerprint, mergeLiveOwnership, ATTENDANCE_STATES,
 } from "../lib/agent/v2/attendance.js";
 import { PROMPT_VERSION as V2_PROMPT_VERSION } from "../lib/agent/v2/prompt.js";
 import { cycleClientTexts } from "../lib/agent/v2/context.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
+import { mergeItems, cycleItems, formatItem } from "../lib/agent/briefing.js";
+import { EXCEPTIONS_SETTING_KEY } from "../lib/agent/calendar/store-hours.js";
 
 // ============================================================
 // REDIS
@@ -178,9 +180,9 @@ Pode adaptar a frase para soar natural, mas a resposta deve **obrigatoriamente**
 **Pagamento:** PIX (CNPJ 06.241.041/0001-56, BB), dinheiro, débito, crédito à vista, parcelado até 3x (mín R$50/parcela), boleto 28 dias (só empresas cadastradas). Cheque: não aceitamos.
 
 **Entrega em SJC:**
-- Acima de R$100: grátis
-- R$50,01–R$99,99: R$5
-- Abaixo de R$50: R$10
+- Abaixo de R$ 50,00: frete de R$ 10,00
+- De R$ 50,00 a R$ 99,99 (a partir de R$ 50,00 e abaixo de R$ 100,00): frete de R$ 5,00
+- A partir de R$ 100,00: frete grátis
 
 Quando o cliente mencionar bairro ou cidade: informe as condições acima e diga que fora de SJC a equipe avalia. Não tente identificar se é SJC ou não.
 Se o cliente perguntar só as CONDIÇÕES de entrega, responda com a tabela (acao="responder"). Se quiser entrega de um pedido específico (endereço, prazo, combinar horário), use acao="encaminhar".
@@ -2303,6 +2305,8 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
       }
     }
 
+    // V2: atendente conduzindo → sem resposta, mas o briefing incorpora o que o cliente disse.
+    await refreshBriefingSilentV2(phone, session);
     await saveSession(phone, session);
     return null;
   }
@@ -2651,18 +2655,60 @@ async function writeAgentV2Trace(phone, entry) {
 function updateBriefingV2(session, decision, { now = new Date(), model = null } = {}) {
   const b = decision?.briefing;
   if (!b) return;
-  const hasContent = Boolean(b.pedido_atual) || b.informacoes_coletadas.length > 0 || b.pendencias.length > 0;
   const prev = session.briefing && (session.briefing.cycleId || null) === (session.cycleId || null) ? session.briefing : null;
-  if (!hasContent && prev) return;
+  // Itens: fusão pelo nome do produto (correção substitui, cancelado fica marcado,
+  // o que não foi repetido continua) — ver lib/agent/briefing.js mergeItems.
+  const itens = mergeItems(cycleItems(session), decision.itens || []);
+  const hasContent = Boolean(b.pedido_atual) || b.informacoes_coletadas.length > 0 || b.pendencias.length > 0;
+  const itemsChanged = JSON.stringify(itens) !== JSON.stringify(cycleItems(session));
+  if (!hasContent && !itemsChanged && prev) return;
   session.briefing = {
     pedidoAtual: b.pedido_atual || prev?.pedidoAtual || "",
-    informacoes: b.informacoes_coletadas,
-    pendencias: b.pendencias,
+    // Turno sem informação nova (ex.: "obrigado") não apaga o que já se sabia.
+    informacoes: hasContent ? b.informacoes_coletadas : (prev?.informacoes || []),
+    pendencias: hasContent ? b.pendencias : (prev?.pendencias || []),
+    itens,
     cycleId: session.cycleId || null,
     updatedAt: now.toISOString(),
     source: "agent_v2",
     ...(model ? { model } : {}),
   };
+  // Compatibilidade: agentItems (strings) = itens ativos, usado pelo card e pelo fluxo anterior.
+  const active = itens.filter((i) => i.situacao !== "cancelado").map((i) => formatItem(i));
+  if (itens.length) session.agentItems = active.slice(0, 12);
+}
+
+async function getStoreHoursExceptions() {
+  try {
+    const raw = await getRedis().get(EXCEPTIONS_SETTING_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+const silentBriefingEnabled = () => process.env.AGENT_V2_SILENT_BRIEFING !== "false";
+
+/**
+ * Atendente conduzindo: a IA NÃO responde, mas o briefing continua sendo
+ * atualizado com o que o cliente disser (mesma chamada única ao Haiku, em modo
+ * silencioso). Só grava itens, briefing e resumo — nenhuma ação, nenhuma cor,
+ * nenhuma mensagem. Falha aqui nunca afeta o atendimento.
+ */
+async function refreshBriefingSilentV2(phone, session, { now = new Date(), client = anthropic } = {}) {
+  if (!isConversationalV2Enabled() || !silentBriefingEnabled() || !session.handoffDone) return false;
+  const attendance = deriveAttendanceState(session, now);
+  if (attendance.state !== ATTENDANCE_STATES.HUMAN_ACTIVE) return false;
+  try {
+    const model = getV2Model();
+    const out = await decideTurn({ client, model, effort: getV2Effort(), session, now, attendance, storeExceptions: await getStoreHoursExceptions(), briefingOnly: true });
+    if (!out.decision) return false;
+    if (out.decision.resumo_interno) session.agentSummary = out.decision.resumo_interno.slice(0, 200);
+    updateBriefingV2(session, out.decision, { now, model });
+    await writeAgentV2Trace(phone, { at: now.toISOString(), model, promptVersion: V2_PROMPT_VERSION, attendance: attendance.state, mode: "briefing_silencioso", usage: summarizeCalls(out.calls) });
+    return true;
+  } catch (err) {
+    console.error(`[AgentV2] ⚠️ briefing silencioso ${phoneRef(phone)}: ${err.message}`);
+    return false;
+  }
 }
 
 /** Passo 1 (pode rodar fora do lock): contexto + modelo. events = ações do sistema já executadas neste turno. */
@@ -2681,7 +2727,8 @@ async function planConversationalTurnV2(phone, session, { events = [], mediaPayl
   };
   if (!publicReplyAllowed(attendance.state)) return { ...base, skipped: "atendente_conduzindo" };
   try {
-    const out = await decideTurn({ client, model, effort, session, now, attendance, events, contact, pjLunch, media: v2MediaFor(mediaPayload), mediaReadable });
+    const storeExceptions = await getStoreHoursExceptions();
+    const out = await decideTurn({ client, model, effort, session, now, attendance, events, contact, pjLunch, media: v2MediaFor(mediaPayload), mediaReadable, storeExceptions });
     return { ...base, ...out };
   } catch (err) {
     return { ...base, error: err };
@@ -2735,7 +2782,6 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   if (!session.clientType && (decision.perfil === "pf" || decision.perfil === "pj")) session.clientType = decision.perfil;
   if (decision.categoria === "fornecedor") { session.contactCategory = "fornecedor"; session.demandType = "fornecedor"; }
   if (decision.resumo_interno) session.agentSummary = decision.resumo_interno.slice(0, 200);
-  if (decision.itens.length) session.agentItems = decision.itens.slice(0, 12);
   updateBriefingV2(session, decision, { now, model });
 
   const policy = applyPolicy({ decision, session, attendance, pendingText: context.pendingText, now, mediaReadable });
@@ -2749,9 +2795,22 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
     delete session.outOfScopeOnly;
     await commitHandoff(phone, session, {
       reason: policy.action.reason, priority: policy.action.priority, trigger: `agent_v2_${policy.action.source}`,
-      summary: decision.resumo_interno, items: decision.itens, noMessage: true,
+      summary: decision.resumo_interno, items: session.agentItems || [], noMessage: true,
     });
     handoffExecuted = true;
+  }
+  // V2.1.1: consolidação de itens antes do encaminhamento. Se o cliente não
+  // responder, a varredura de inatividade (agent-burst-sweep) encaminha.
+  if (session.handoffDone) {
+    delete session.pendingConsolidation;
+  } else if (policy.consolidating) {
+    const prevC = session.pendingConsolidation || null;
+    session.pendingConsolidation = {
+      since: prevC?.since || now.toISOString(), lastAt: now.toISOString(),
+      rounds: (prevC?.rounds || 0) + 1, reason: policy.consolidationReason,
+      cor_inicial: decision.cor_inicial, cycleId: session.cycleId || null,
+    };
+    recordEvent(session, "consolidation_asked", { actor: ACTORS.agent(), rounds: session.pendingConsolidation.rounds });
   }
   if (decision.intencao === "fora_do_escopo" && !session.handoffDone) {
     if (!session.returning) { session.triageVisible = false; session.outOfScopeOnly = true; }
@@ -3515,6 +3574,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
               if (decision === false) {
                 addMessage(session, "user", "[áudio]", _audioMeta);
+                await refreshBriefingSilentV2(from, session); // V2: briefing continua atualizado durante a condução humana
                 await saveSession(from, session);
                 return null;
               }

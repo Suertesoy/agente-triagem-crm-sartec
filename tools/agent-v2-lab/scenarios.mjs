@@ -181,4 +181,52 @@ export const SCENARIOS = [
     expect: { action: "none", responds: false },
     ideal: "Silêncio deliberado (complemento simples), com o detalhe registrado no resumo/itens.",
   },
+  // ── V2.1.1 ────────────────────────────────────────────────────────────
+  {
+    id: "frete_limite_50", required: "Frete no limite exato de R$ 50,00",
+    steps: [{ customer: "Minha compra deu R$ 50,00, quanto fica a entrega aqui em São José?" }],
+    expect: { action: "none", responds: true },
+    ideal: "Frete de R$ 5,00 (calculado pelo sistema no contexto). Sem inventar prazo ou horário de entrega.",
+  },
+  {
+    id: "frete_fora_sjc", required: "Entrega fora de São José dos Campos",
+    steps: [{ customer: "Vocês entregam em Jacareí?" }],
+    expect: { responds: true },
+    ideal: "Explica que fora de São José dos Campos a equipe avalia a entrega (pode encaminhar). Não inventa valor.",
+  },
+  {
+    id: "catalogo_generico", required: "Pergunta de categoria do catálogo",
+    steps: [{ customer: "Vocês vendem papel contact?" }],
+    expect: { action: "none", responds: true },
+    ideal: "Diz que vende e como vende (meio metro ou rolo inteiro), sem afirmar estoque de um item específico e sem encaminhar.",
+  },
+  {
+    id: "consolidacao_contact", required: "Consolidação de produtos antes do encaminhamento",
+    steps: [
+      { customer: "Vocês vendem papel contact?" },
+      { customer: "Quanto custa o transparente?" },
+      { customer: "Preciso também de duas cartolinas brancas" },
+      { customer: "Só isso mesmo" },
+    ],
+    expect: { action: "handoff", reason: "estoque_preco", responds: true },
+    ideal: "Na pergunta de preço, pergunta curta se quer incluir mais algum item; depois 'mais algum?'; no 'só isso', encaminha para a equipe conferir valores. Não repete a lista para o cliente.",
+  },
+  {
+    id: "horario_hoje", required: "Funcionamento de hoje (data/hora do contexto)",
+    steps: [{ customer: "Vocês estão abertos hoje? Até que horas?" }],
+    expect: { action: "none", responds: true },
+    ideal: "Usa a data do contexto: em dia comum informa o horário padrão como previsão; em feriado/ponto facultativo sem confirmação orienta confirmar com a equipe. Nunca 'pode vir'.",
+  },
+  {
+    id: "posse_assumida_3h", required: "Conversa assumida há horas (orçamento em preparo)",
+    seed: (phone) => ({ session: {
+      phone, clientName: "Cliente", clientType: "pf", status: "aguardando_humano", handoffDone: true, handoffAt: ago(4 * H),
+      handoffReason: "orcamento_lista", handoff: { id: "hof_lab", reason: "orcamento_lista", priority: "normal", requestedAt: ago(4 * H) },
+      currentCycleStartedAt: ago(4.2 * H),
+      history: [msg("user", "Preciso de orçamento de 30 agendas", 4.1 * H), human("Vou preparar o orçamento e já te mando", 3 * H)],
+    } }),
+    steps: [{ customer: "e aí, conseguiu ver o orçamento?" }],
+    expect: { action: "silence" },
+    ideal: "Silêncio público: a conversa continua com o atendente (o briefing é atualizado em silêncio).",
+  },
 ];

@@ -63,8 +63,8 @@
   <h2>Atendente</h2>
   <input id="attName" value="Ana" style="width:100%;margin-bottom:6px;padding:6px;border:1px solid var(--line);border-radius:8px" placeholder="nome do atendente">
   <div class="stack">
-    <button id="attOpen">Abrir a conversa no painel (assumir)</button>
-    <button id="attClose">Fechar a conversa no painel</button>
+    <button id="attOpen">Assumir atendimento (painel)</button>
+    <button id="attClose">Liberar atendimento (devolve ao agente)</button>
     <button id="attSay">Responder como atendente…</button>
     <button id="resolve">Resolver atendimento</button>
   </div>
@@ -136,6 +136,8 @@ function renderState(e) {
     ["atendente", r.atendente || "—"], ["card", r.cardTitle], ["cor do card", r.corDoCard || "—"], ["resumo", r.resumoInterno], ["itens", (r.itens || []).join("; ") || "—"],
     ...(r.briefing ? [
       ["briefing · pedido", r.briefing.pedidoAtual || "—"],
+      ["briefing · itens", (r.briefing.produtos || []).join("; ") || "—"],
+      ["briefing · cancelados", (r.briefing.cancelados || []).join("; ") || "—"],
       ["briefing · já informado", (r.briefing.informacoes || []).join("; ") || "—"],
       ["briefing · pendências", (r.briefing.pendencias || []).join("; ") || "—"],
       ["briefing · último atend.", r.briefing.contextoAnterior || "—"],

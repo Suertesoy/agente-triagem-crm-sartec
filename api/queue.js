@@ -14,6 +14,7 @@ import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
 import { resolveCardColor } from "../lib/agent/card-color.js";
+import { cycleItems, formatItem } from "../lib/agent/briefing.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 
 let redisClient = null;
@@ -104,6 +105,12 @@ function buildOperationalSummary(session) {
 
 // ── Detalhes complementares (contexto + itens de pedido) ────────────────────
 function buildOperationalDetails(session) {
+  // V2.1.1: com briefing da IA no ciclo, o card usa os itens organizados por ela
+  // (sem deduzir itens, prazo ou setor por palavras soltas).
+  const structured = cycleItems(session);
+  if (structured.length) {
+    return { context: [], items: structured.filter((i) => i.situacao !== "cancelado").map((i) => formatItem(i)) };
+  }
   // Lista escolar: aluno/observações + itens completos da lista (sem limitar a
   // 4 — o painel decide como truncar visualmente no card fechado). Escola/série
   // já têm linha dedicada no card expandido (c.escola/c.serie), não repete aqui.

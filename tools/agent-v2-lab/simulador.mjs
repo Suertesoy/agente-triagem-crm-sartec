@@ -28,6 +28,22 @@ const PRESETS = {
   novo: { label: "Cliente novo", seed: () => ({}), hint: "Falo com humano?" },
   fornecedor: { label: "Fornecedor (contato novo)", seed: () => ({}), hint: "Boa tarde, sou fornecedor e gostaria de falar com o setor de compras, por gentileza." },
   pf_conhecido: { label: "Cliente PF conhecido", seed: () => ({ contact: { clientType: "pf" } }), hint: "Vocês têm caderno de desenho A3?" },
+  consolidacao: { label: "Consolidação de itens (papel contact)", seed: () => ({ contact: { clientType: "pf" } }), hint: "Vocês vendem papel contact?  →  Quanto custa o transparente?  →  Preciso também de duas cartolinas brancas  →  Só isso mesmo" },
+  frete: { label: "Frete (limites da política)", seed: () => ({ contact: { clientType: "pf" } }), hint: "Minha compra deu R$ 49,99, quanto fica a entrega?" },
+  horario: { label: "Horário de hoje / feriado", seed: () => ({ contact: { clientType: "pf" } }), hint: "Vocês abrem amanhã? Até que horas?" },
+  assumida: {
+    label: "Assumida por atendente há 3 h (orçamento em preparo)",
+    hint: "e aí, conseguiu ver o orçamento?",
+    seed: (phone) => ({ session: {
+      phone, clientName: "Cliente", clientType: "pf", status: "aguardando_humano", handoffDone: true, handoffAt: ago(4 * H),
+      handoffReason: "orcamento_lista", handoff: { id: "hof_sim2", reason: "orcamento_lista", priority: "normal", requestedAt: ago(4 * H), trigger: "agent_v2_ai" },
+      currentCycleStartedAt: ago(4.2 * H),
+      history: [
+        { role: "user", content: "Preciso de orçamento de 30 agendas 2027", createdAt: ago(4.1 * H) },
+        { role: "assistant", content: "Vou preparar o orçamento e já te mando", sentByHuman: true, attendantName: "Ana", attendantId: "ana", createdAt: ago(3 * H) },
+      ],
+    } }),
+  },
   pj_conhecido: { label: "Empresa (PJ) conhecida", seed: () => ({ contact: { clientType: "pj" } }), hint: "Bom dia, preciso de cotação de 20 resmas de sulfite A4 para o escritório." },
   recorrente: {
     label: "Cliente recorrente (atendimento resolvido há 3 dias)",
@@ -138,6 +154,9 @@ const server = http.createServer(async (req, res) => {
       case "/api/atendente/fechar": await lab.attendantCloses(b.phone, b.name || "Ana"); return json(res, 200, { estado: await state(b.phone) });
       case "/api/atendente/enviar": await lab.attendantSays(b.phone, b.name || "Ana", b.text); return json(res, 200, { estado: await state(b.phone) });
       case "/api/resolver": await lab.resolve(b.phone); return json(res, 200, { estado: await state(b.phone) });
+      // Exceção de funcionamento (horário CONFIRMADO) — mesmo formato da chave de produção, sem interface no painel.
+      // { "AAAA-MM-DD": { aberto: true, abre: "08:30", fecha: "13:00", nota: "..." } } ou { aberto: false }
+      case "/api/excecoes": await lab.redis.set("sartec:settings:storeHoursExceptions", JSON.stringify(b.excecoes || {})); return json(res, 200, { ok: true });
       case "/api/tempo": {
         // "Avança o relógio": recua todos os horários da conversa (retorno após resolução, posse expirada, etc.).
         const s = await lab.getSession(b.phone);

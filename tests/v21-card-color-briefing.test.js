@@ -339,6 +339,7 @@ describe("V2.1 — briefing do atendimento", () => {
       perfil: "Pessoa física · Cliente recorrente",
       pedidoAtual: "Material escolar do 5º ano",
       produtos: ["2 cadernos 10 matérias, capa azul", "1 estojo duplo"],
+      cancelados: [],
       informacoes: ["Retirada na loja"],
       pendencias: ["Confirmar disponibilidade e preço"],
       contextoAnterior: "14/11/2026: Comprou 2 cadernos de desenho A3",

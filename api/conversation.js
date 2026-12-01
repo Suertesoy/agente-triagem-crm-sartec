@@ -241,6 +241,8 @@ async function handler(req, res) {
       // V2.1: briefing do atendimento (sem alertas e sem horário de atualização)
       cycleId:        session.cycleId        || null,
       briefing:       buildBriefingView(session),
+      // Encaminhamento feito pela IA/sistema neste ciclo (o painel mostra a janela do briefing uma vez por encaminhamento)
+      handoffId:      session.handoffDone && session.handoff?.id ? session.handoff.id : null,
       // Campos do card
       dataLimite:     session.dataLimite     || "",
       formaEntrega:   session.formaEntrega   || "",

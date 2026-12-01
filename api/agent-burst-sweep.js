@@ -52,6 +52,8 @@ import {
 } from "./webhook.js";
 import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
 import { ownershipFingerprint } from "../lib/agent/v2/attendance.js";
+import { applyAiInitialColor } from "../lib/agent/card-color.js";
+import { cycleClientTexts } from "../lib/agent/v2/context.js";
 
 // Turno que ficou pendente além disso (cron parado) não recebe resposta tardia
 // com contexto velho: vai direto para a fila humana.
@@ -252,6 +254,20 @@ async function markStaleTriage(redis, now) {
         if ((session.status || "ativo") !== "ativo" || session.handoffDone || session.outOfScopeOnly) return;
         const lastAct = session.lastActivityAt ? new Date(session.lastActivityAt).getTime() : null;
         if (!lastAct || Date.now() - lastAct <= TRIAGE_INACTIVE_MS) return;
+        // V2.1.1: o agente perguntou se a pessoa queria incluir mais itens e ela não
+        // respondeu — o pedido já organizado vai para a equipe (sem mensagem ao cliente).
+        const pc = session.pendingConsolidation;
+        if (pc && (pc.cycleId || null) === (session.cycleId || null)) {
+          applyAiInitialColor(session, pc.cor_inicial, { clientMessages: cycleClientTexts(session) });
+          delete session.pendingConsolidation;
+          recordEvent(session, "consolidation_timeout", { actor: ACTORS.system(), rounds: pc.rounds || 0 });
+          await commitHandoff(phone, session, {
+            reason: pc.reason || "estoque_preco", trigger: "consolidation_timeout", noMessage: true,
+            summary: session.agentSummary || undefined, items: session.agentItems || [],
+          });
+          marked++;
+          return;
+        }
         session.status = "triagem_incompleta";
         session.triageVisible = true;
         recordEvent(session, "triage_incomplete", { actor: ACTORS.system(), reason: "inactive_5min" });

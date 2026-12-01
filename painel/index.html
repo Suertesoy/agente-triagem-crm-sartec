@@ -4052,6 +4052,17 @@
     .briefing-body .bf-list { margin: 0; padding-left: 16px; }
     .briefing-body .bf-list li { margin: 0; }
     .briefing-body .bf-empty { color: var(--text-secondary); }
+    /* Janela do briefing (1ª abertura de atendimento encaminhado) */
+    .briefing-popup-overlay { position: fixed; inset: 0; z-index: 1200; background: rgba(15,23,42,.38); display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .briefing-popup { background: #fff; border-radius: 14px; box-shadow: 0 12px 40px rgba(15,23,42,.25); width: min(440px, 100%); max-height: min(78vh, 640px); display: flex; flex-direction: column; overflow: hidden; }
+    .briefing-popup-title { font-size: .8rem; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--brand-navy); padding: 14px 18px 8px; }
+    .briefing-popup-body { display: flex; flex-direction: column; padding: 0 18px 12px; overflow-y: auto; font-size: .8rem; }
+    .briefing-popup-continue { margin: 0 18px 16px; padding: 11px 14px; border: 0; border-radius: 10px; background: var(--brand-navy); color: #fff; font-weight: 700; font-size: .85rem; cursor: pointer; }
+    .briefing-popup-continue:focus-visible { outline: 3px solid rgba(59,130,246,.45); outline-offset: 2px; }
+    @media (max-width: 768px) {
+      .briefing-popup-overlay { align-items: flex-end; padding: 0; }
+      .briefing-popup { width: 100%; border-radius: 16px 16px 0 0; max-height: 82vh; padding-bottom: env(safe-area-inset-bottom, 0px); }
+    }
 
     /* ══════════════════════════════════════════════════
        ZONAS ESTRUTURAIS DO CARD
@@ -5017,8 +5028,8 @@
          que reabriria espaço; a regra abaixo sempre vence porque display:none
          explícito de classe/id só perde para um display INLINE não-vazio, e
          o "" que o JS grava limpa o inline em vez de reescrevê-lo. */
-      /* V2.1: o briefing do atendimento existe no celular — compacto, abre no
-         1º acesso ao atendimento e depois fica recolhido no título. */
+      /* V2.1: o briefing do atendimento existe no celular — compacto e recolhido
+         no título (a 1ª apresentação é a janela do briefing). */
       #modal-summary-block > summary { padding: 7px 14px; }
       #modal-summary-block[open] .briefing-body { max-height: 38vh; overflow-y: auto; }
 
@@ -9031,8 +9042,8 @@ function buildCard(c, col, cols) {
   // V2.1 — cor do card: decidida no servidor (cor inicial da IA no encaminhamento;
   // depois que um humano move o card, a cor da etapa). Não há mais cor manual.
   const cardColor = cardColorOf(c);
-  // Aguardando resposta de template — sinalização visual automática, só em card branco
-  const isTemplateWaiting = !isResolved && cardColor === "branco" && c.conversationWindowStatus === "waiting_template_reply" && c.lastTemplateDeliveryStatus !== "failed";
+  // V2.1.1: a espera por resposta de template NÃO interfere na cor (continua
+  // controlada internamente: janela, rótulo do botão, polling e status de entrega).
 
   let cls = "card";
 
@@ -9041,8 +9052,6 @@ function buildCard(c, col, cols) {
     cls += " resolvido";
   } else if (CARD_COLOR_CLASS[cardColor]) {
     cls += CARD_COLOR_CLASS[cardColor];
-  } else if (isTemplateWaiting) {
-    cls += " card-template-waiting";
   }
   // warn-10/urgent/forgotten removidos — sem coloração automática por tempo de espera
 
@@ -9702,22 +9711,55 @@ function adjustModalPolling(data) {
 // (urgência, frustração, falha de encaminhamento), sem classificações de
 // sentimento e sem horário de atualização. Seção vazia não aparece. Atualiza
 // sozinho a cada leitura da conversa (o servidor reflete o último turno da IA).
-const _briefingSeenKey = (data) => "sartec_briefing_seen:" + data.phone + ":" + (data.cycleId || "");
 function briefingList(items) {
   return `<ul class="bf-list">${items.map(i => `<li>${esc(i)}</li>`).join("")}</ul>`;
 }
-function buildBriefingHTML(b) {
+function briefingRowsHTML(b) {
   const rows = [];
   const head = [b.identificacao ? `<strong>${esc(b.identificacao)}</strong>` : "", b.perfil ? `<span>${esc(b.perfil)}</span>` : ""].filter(Boolean).join("");
   if (head) rows.push(`<div class="bf-ident">${head}</div>`);
   const row = (label, html) => rows.push(`<div class="bf-row"><span class="bf-k">${label}</span><div class="bf-v">${html}</div></div>`);
   if (b.pedidoAtual) row("Pedido", esc(b.pedidoAtual));
   if (b.produtos?.length) row("Itens", briefingList(b.produtos));
+  if (b.cancelados?.length) row("Cancelado pelo cliente", briefingList(b.cancelados));
   if (b.informacoes?.length) row("Já informado", briefingList(b.informacoes));
   if (b.pendencias?.length) row("Pendências", briefingList(b.pendencias));
   if (b.contextoAnterior) row("Último atendimento", esc(b.contextoAnterior));
   if (!b.pedidoAtual && !b.produtos?.length) rows.push(`<div class="bf-empty">Pedido ainda não identificado nas mensagens.</div>`);
-  return `<summary>Briefing do atendimento</summary><div class="modal-summary-body briefing-body">${rows.join("")}</div>`;
+  return rows.join("");
+}
+function buildBriefingHTML(b) {
+  return `<summary>Briefing do atendimento</summary><div class="modal-summary-body briefing-body">${briefingRowsHTML(b)}</div>`;
+}
+const briefingHasContent = (b) => !!b && !!(b.pedidoAtual || b.produtos?.length || b.informacoes?.length || b.pendencias?.length);
+
+// Janela compacta do briefing na PRIMEIRA abertura de um atendimento encaminhado
+// pela IA/sistema — uma vez por encaminhamento (novo ciclo = novo encaminhamento =
+// nova janela). Não reaparece no polling, em atualizações nem ao reabrir. Sem
+// briefing, não aparece e nada é bloqueado.
+const _briefingPopupKey = (data) => "sartec_briefing_popup:" + data.phone + ":" + (data.cycleId || "") + ":" + (data.handoffId || "");
+function maybeShowBriefingPopup(data) {
+  if (!data || !data.handoffId || data.status !== "aguardando_humano" || !briefingHasContent(data.briefing)) return;
+  const key = _briefingPopupKey(data);
+  try { if (localStorage.getItem(key)) return; localStorage.setItem(key, "1"); } catch { return; }
+  closeBriefingPopup();
+  const wrap = document.createElement("div");
+  wrap.id = "briefing-popup";
+  wrap.className = "briefing-popup-overlay";
+  wrap.innerHTML = `<div class="briefing-popup" role="dialog" aria-modal="true" aria-labelledby="briefing-popup-title">
+      <div class="briefing-popup-title" id="briefing-popup-title">Briefing do atendimento</div>
+      <div class="briefing-popup-body briefing-body">${briefingRowsHTML(data.briefing)}</div>
+      <button type="button" class="briefing-popup-continue" onclick="closeBriefingPopup()">Continuar atendimento</button>
+    </div>`;
+  wrap.addEventListener("click", (e) => { if (e.target === wrap) closeBriefingPopup(); });
+  document.body.appendChild(wrap);
+  document.addEventListener("keydown", _briefingPopupEsc);
+  setTimeout(() => wrap.querySelector(".briefing-popup-continue")?.focus(), 0);
+}
+function _briefingPopupEsc(e) { if (e.key === "Escape") closeBriefingPopup(); }
+function closeBriefingPopup() {
+  document.getElementById("briefing-popup")?.remove();
+  document.removeEventListener("keydown", _briefingPopupEsc);
 }
 function renderBriefing(data) {
   let block = document.getElementById("modal-summary-block");
@@ -9736,13 +9778,12 @@ function renderBriefing(data) {
   const convKey = data.phone + ":" + (data.cycleId || "");
   if (block.dataset.phone !== convKey) {
     // Nova conversa aberta: no desktop a caixa fica sempre aberta (coluna lateral);
-    // no celular abre no PRIMEIRO acesso ao atendimento e depois fica recolhida,
-    // disponível pelo título.
+    // no celular fica recolhida, disponível pelo título. A apresentação inicial é a
+    // janela do briefing (maybeShowBriefingPopup), uma vez por encaminhamento.
     block.dataset.phone = convKey;
     delete block.dataset.userOpen;
-    let first = true;
-    try { first = !localStorage.getItem(_briefingSeenKey(data)); localStorage.setItem(_briefingSeenKey(data), "1"); } catch {}
-    block.open = window.innerWidth >= 900 || first;
+    block.open = window.innerWidth >= 900;
+    maybeShowBriefingPopup(data);
   } else if (block.dataset.userOpen) {
     block.open = block.dataset.userOpen === "1";
   }
@@ -9844,6 +9885,7 @@ function renderModal(data) {
 }
 
 function closeModal() {
+  closeBriefingPopup();
   _aaRegistered = false;
   clearInterval(_aaIntervalId);
   _aaIntervalId = null;

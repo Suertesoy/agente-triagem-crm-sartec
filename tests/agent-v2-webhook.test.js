@@ -144,16 +144,20 @@ describe("V2 pelo webhook — compreensão e ações", () => {
     assert.ok(!(s.events || []).some((e) => e.type === "attention_requested"));
   });
 
-  test("atendente conduzindo (posse fresca no painel): nenhuma chamada ao modelo e nenhuma resposta", async () => {
+  test("atendente conduzindo (posse fresca no painel): nenhuma resposta; só o briefing silencioso (V2.1.1)", async () => {
     const phone = "+5512981000006";
     await forceSetSession(phone, (s) => Object.assign(s, {
       clientType: "pf", handoffDone: true, status: "aguardando_humano", currentCycleStartedAt: ago(20),
       activeAttendant: { id: "ana", name: "Ana" }, activeAttendantAt: ago(1), history: [],
     }));
-    const seen = script(turn({ resposta: "não deveria sair" }));
+    const seen = script(turn({ resposta: "não deveria sair", responder: true, acao: "encaminhar_humano", motivo: "pedido_humano" }));
     const { calls } = await sendText(phone, "oi, alguma novidade?", { msgId: "o1" });
     assert.deepEqual(texts(calls), []);
-    assert.equal(seen.length, 0);
+    assert.equal(seen.length, 1, "uma chamada em modo silencioso, só para o briefing");
+    assert.match(seen[0].messages[0].content.at(-1).text, /MODO SILENCIOSO/);
+    const s = await getSession(phone);
+    assert.ok(!s.history.some((m) => m.agentV2), "nenhuma mensagem da IA");
+    assert.equal(s.handoff, undefined, "nenhuma ação executada");
   });
 
   test("corrida: atendente abre a conversa DURANTE a geração → a resposta não sai e a posse não é apagada", async () => {

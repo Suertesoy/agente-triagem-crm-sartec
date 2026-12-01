@@ -223,6 +223,158 @@ O briefing substitui o "Resumo para o atendente", que deduzia "Pedido urgente", 
 - Sem a engrenagem de classificações. As categorias existentes, inclusive as personalizadas, continuam no seletor do card; nada foi apagado ou renomeado.
 - Sem destaque automático por urgência: o selo "Urgente", o prefixo "urgente:" e o "Pedido urgente" dos detalhes do card foram removidos. O motivo e a prioridade continuam gravados como dados.
 
-### 12.5 Pendente de especificação
+### 12.5 Pendente de especificação (superado pela V2.1.1, seção 13)
 
 O complemento cita decisões de V2.1 que **não constam** deste repositório nem das mensagens recebidas: a política de entrega e o calendário de feriados. Elas não foram implementadas. O agente continua dizendo que não sabe o dia nem se é feriado.
+
+## 13. V2.1.1: finalização (frete, calendário, consolidação, posse e janela do briefing)
+
+> A seção 12.5 ("Pendente de especificação") foi superada: a política de entrega e o calendário de feriados agora estão implementados.
+
+### 13.1 Cor do card sem interferência do template
+
+O estado "aguardando resposta de template" não muda mais a cor do card. A cor vem só de duas fontes: a classificação inicial da IA e a etapa depois que um humano move o card.
+
+O controle de espera por template continua igual: janela de 24h, rótulo "Reabrir conversa", polling rápido, status de entrega e o indicador "Aguard." no rodapé.
+
+### 13.2 Política oficial de entrega (`lib/agent/delivery.js`)
+
+| Valor da compra | Frete em São José dos Campos |
+|---|---|
+| abaixo de R$ 50,00 | R$ 10,00 |
+| a partir de R$ 50,00 e abaixo de R$ 100,00 | R$ 5,00 |
+| a partir de R$ 100,00 | grátis |
+| fora de São José dos Campos | a equipe avalia |
+
+- O cálculo é feito em centavos: R$ 49,99 paga R$ 10,00; R$ 50,00 paga R$ 5,00; R$ 99,99 paga R$ 5,00; R$ 100,00 tem frete grátis.
+- Quando o cliente cita um valor e fala em frete ou entrega, o código calcula o frete e o coloca no contexto. O modelo não faz a conta.
+- O mesmo texto oficial alimenta o fato `entrega` (V2), a resposta aprovada da V1 e o prompt da V1, que antes tinham limites ambíguos em R$ 50,00 e R$ 100,00.
+
+### 13.3 Contexto temporal (`lib/agent/calendar/store-hours.js`)
+
+A cada turno, o sistema informa ao modelo:
+- data, hora e dia da semana no fuso America/Sao_Paulo;
+- o horário padrão do dia, marcado como **previsto**;
+- se, pelo horário padrão, a loja estaria aberta agora;
+- amanhã e os próximos 14 dias que tenham feriado, ponto facultativo ou exceção;
+- as exceções cadastradas.
+
+O prompt estático continua sem data, para não perder o cache.
+
+**Horário previsto e confirmado:**
+- Um horário só é **confirmado** quando há exceção cadastrada na chave Redis `sartec:settings:storeHoursExceptions`. Formato: `{ "AAAA-MM-DD": { "aberto": true, "abre": "08:30", "fecha": "13:00", "nota": "..." } }`, ou `{ "aberto": false }` para fechado.
+- Ainda não há tela no painel para cadastrar exceções. O simulador local tem o endpoint `/api/excecoes`.
+- Em feriado ou ponto facultativo sem exceção, o contexto diz "Funcionamento NÃO confirmado" e o agente orienta confirmar com a equipe.
+
+**O que o verificador aceita:**
+- o horário padrão apresentado como previsão ("pelo horário normal…");
+- em feriado, só com a orientação de confirmar.
+
+O verificador recusa "pode vir", "te esperamos" e "hoje abrimos…" sem qualificação.
+
+### 13.4 Calendário de feriados (`lib/agent/calendar/holidays-sjc.js`)
+
+**Versão:** `2026-12-01`.
+
+**Anos cobertos:**
+- feriados definidos em lei: 2026, 2027 e 2028;
+- pontos facultativos: só 2026, porque o calendário municipal de 2027 não havia sido publicado na consulta.
+
+**Tipos:**
+- `feriado_nacional`, `feriado_estadual` e `feriado_municipal`;
+- `ponto_facultativo`: não é feriado e não obriga o comércio;
+- `data_comemorativa`: sem efeito sobre o funcionamento.
+
+**Feriados móveis:** a Páscoa é calculada pelo algoritmo de Meeus/Jones/Butcher. A Sexta-feira Santa cai 2 dias antes e o Corpus Christi, 60 dias depois.
+
+**Fontes:**
+
+| Fonte | Datas |
+|---|---|
+| Lei 662/1949, com a redação da Lei 10.607/2002 | 1/1, 21/4, 1/5, 7/9, 2/11, 15/11, 25/12 |
+| Lei 6.802/1980 | 12/10 |
+| Lei 14.759/2023 | 20/11 |
+| Lei estadual SP 9.497/1997 | 9/7 |
+| Lei municipal de SJC 1.324/1967 | Sexta-feira Santa, Corpus Christi, 27/7 (fundação da cidade), 2/11 |
+| Lei municipal de SJC 8.821/2012 | 19/3 (São José, padroeiro) |
+| Prefeitura de SJC, Circular 006-SGAF/2025 (Diário do Município de 03/10/2025) | calendário de 2026, conferido por teste. Pontos facultativos: 17/2 (Carnaval), 30/10, 24/12 e 31/12 |
+
+**Regras de uso:**
+- A base não presume fechamento: feriado é informado como feriado, com orientação de confirmar o horário.
+- Datas fora dos anos da base não trazem informação de feriado.
+- Atualizar a base exige commit e revisão. Não há consulta externa em tempo real.
+
+### 13.5 Catálogo, estoque, preço e consolidação
+
+- **Pergunta de categoria** ("vocês vendem X?"): se X está no catálogo oficial, o agente diz que a Sartec trabalha com isso, sem encaminhar. Afirmar estoque continua proibido.
+- **Preço ou disponibilidade:** antes de encaminhar, a IA pode perguntar se a pessoa quer incluir mais itens, usando `consolidacao="perguntando_mais_itens"`.
+- **Limites que o código impõe** (`applyPolicy`):
+  - vale só para PF e só para as intenções `consulta_estoque_preco` e `compra_produto`;
+  - não vale com fornecedor, pedido de atendente, reclamação ou urgência, nem com mídia ilegível;
+  - no máximo 3 rodadas; depois, o código encaminha (`policy_consolidation_limit`).
+- **Fim da consolidação:** quando a pessoa diz "só isso" (`pedido_completo`), o código encaminha mesmo que a IA não tenha pedido.
+- **Lista completa, lista escolar e PJ:** encaminhamento imediato, como antes.
+- **Inatividade:** se a pessoa não responde à pergunta sobre mais itens, a varredura de inatividade de `agent-burst-sweep` (5 minutos, verificada a cada cerca de 4) encaminha sem mensagem ao cliente (`trigger=consolidation_timeout`). O encaminhamento leva a cor que a IA propôs naquele turno, validada.
+
+### 13.6 Integridade do briefing
+
+**Itens estruturados:** `{ produto, quantidade, caracteristicas, situacao: ativo|cancelado }`. A IA devolve a lista completa a cada turno, e `mergeItems` funde pelo nome do produto:
+- uma correção de quantidade ou de característica substitui o item anterior;
+- um cancelamento fica marcado e aparece em "Cancelado pelo cliente";
+- um item que a IA não repetiu é mantido.
+
+**Turnos em silêncio:** o briefing é atualizado mesmo quando a IA não responde.
+
+**Atendente conduzindo:** a mesma chamada ao Haiku roda em **modo silencioso**. Só itens, briefing e resumo são gravados, sem ação, cor ou mensagem.
+- Desligável com `AGENT_V2_SILENT_BRIEFING=false`.
+- Custo: uma chamada do Haiku por mensagem do cliente durante a condução humana.
+
+**Card:** com briefing da IA no ciclo, os detalhes do card usam os itens organizados por ela, e não mais dedução por expressão regular.
+
+**Consistência:** `/api/conversation` devolve o mesmo briefing para todos os atendentes. O briefing é separado por ciclo.
+
+### 13.7 Posse do atendimento (decisão de estados)
+
+A V2 devolvia a conversa à IA 30 minutos depois da última resposta humana (estado `atendimento_pausado`). Isso foi **extinto**: um orçamento pode levar horas.
+
+**Marcador:** `session.humanOwnership { cycleId, attendantId, attendantName, assumedAt, releasedAt }`, gravado por `api/active-attendant.js`.
+
+| Estado | Quando | IA em público |
+|---|---|---|
+| `aguardando_atendente` | encaminhado, ninguém assumiu neste ciclo | responde só quando agrega |
+| `atendente_conduzindo` | alguém assumiu neste ciclo (botão "Assumir atendimento" ou mensagem do atendente) ou a posse no painel está fresca, **sem prazo** | silêncio (briefing atualizado em silêncio) |
+| `devolvida_ao_agente` | o atendente clicou em **"Liberar atendimento"** depois de assumir | responde como em `aguardando_atendente` |
+| `resolvido` | — | fluxo de retorno |
+
+- Uma nova resposta humana ou um novo "Assumir" volta a ser `atendente_conduzindo`.
+- O controle "Liberar atendimento" já existia no painel. Não há estado novo no Kanban e não foi criada interface nova.
+
+**Efeito colateral aceito:** uma conversa assumida e esquecida fica sem resposta automática até alguém liberá-la ou resolvê-la.
+
+### 13.8 Janela do briefing
+
+**Quando aparece:**
+- Na primeira abertura de um atendimento **encaminhado pela IA ou pelo sistema** (`handoffId` presente), em desktop e celular.
+- Uma vez por encaminhamento: a chave é telefone, ciclo e handoff, gravada no navegador.
+- Não reaparece no polling, em atualizações nem ao reabrir o mesmo atendimento.
+- Um novo ciclo encaminhado gera uma nova janela.
+
+**Conteúdo:** as mesmas seções do briefing e o botão **Continuar atendimento**.
+
+**Depois de fechar:** o briefing fica na coluna lateral (desktop) ou recolhido sob o título (celular).
+
+**Sem briefing:** a janela não aparece, e nada bloqueia o atendimento.
+
+**Não exibe:** alertas, horário ou identificação de conteúdo gerado por IA.
+
+### 13.9 Modelo e avaliação
+
+**Modelo em produção:**
+- O padrão é `claude-haiku-5-5`.
+- Não há troca automática de modelo: a nova tentativa sem ferramenta usa o mesmo modelo, e falhas vão para o fallback técnico.
+
+**Avaliação (`eval.mjs`):**
+- Roda só com o Haiku por padrão.
+- O juiz só é chamado se pedido (`--judge`).
+- Grava `STATUS.txt` e `partial.jsonl` durante a execução, para que uma interrupção não perca resultados.
+- Há 6 cenários novos: frete no limite de R$ 50,00, frete fora de SJC, catálogo genérico, consolidação (papel contact), horário de hoje e conversa assumida há 3 horas.

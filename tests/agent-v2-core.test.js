@@ -73,7 +73,7 @@ describe("V2 — verificador (guard)", () => {
 
 describe("V2 — estado do atendimento (posse)", () => {
   const base = { status: "ativo", currentCycleStartedAt: ago(60), history: [] };
-  test("triagem, aguardando, conduzindo (posse fresca ou resposta recente), pausado e resolvido", () => {
+  test("triagem, aguardando, conduzindo (posse persistente no ciclo) e resolvido", () => {
     assert.equal(deriveAttendanceState(base, NOW).state, ATTENDANCE_STATES.TRIAGE);
     const waiting = { ...base, handoffDone: true, status: "aguardando_humano" };
     assert.equal(deriveAttendanceState(waiting, NOW).state, ATTENDANCE_STATES.WAITING);
@@ -82,7 +82,9 @@ describe("V2 — estado do atendimento (posse)", () => {
     assert.equal(deriveAttendanceState({ ...waiting, activeAttendant: { id: "ana" }, activeAttendantAt: ago(20) }, NOW).state, ATTENDANCE_STATES.WAITING);
     const human = (min) => ({ role: "assistant", sentByHuman: true, attendantName: "Ana", content: "oi", createdAt: ago(min) });
     assert.equal(deriveAttendanceState({ ...waiting, history: [human(10)] }, NOW).state, ATTENDANCE_STATES.HUMAN_ACTIVE);
-    assert.equal(deriveAttendanceState({ ...waiting, history: [human(45)] }, NOW).state, ATTENDANCE_STATES.HUMAN_PAUSED);
+    // V2.1.1: resposta humana antiga continua sendo posse (orçamento pode levar horas).
+    assert.equal(deriveAttendanceState({ ...waiting, history: [human(45)] }, NOW).state, ATTENDANCE_STATES.HUMAN_ACTIVE);
+    assert.equal(deriveAttendanceState({ ...waiting, currentCycleStartedAt: ago(60 * 6), history: [human(60 * 5)] }, NOW).state, ATTENDANCE_STATES.HUMAN_ACTIVE);
     // Resposta humana de CICLO ANTERIOR não conta (caso Tintex).
     assert.equal(deriveAttendanceState({ ...waiting, currentCycleStartedAt: ago(5), history: [human(30)] }, NOW).state, ATTENDANCE_STATES.WAITING);
     assert.equal(deriveAttendanceState({ ...base, status: "resolvido" }, NOW).state, ATTENDANCE_STATES.RESOLVED);
