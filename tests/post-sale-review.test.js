@@ -959,6 +959,30 @@ describe("pós-venda — indicadores, filtro e consistência do espelho", () => 
     assert.equal(env.psCardIndicatorHTML(cards[0]), "");
   });
 
+  test("painel: botão do modal sai de 'Enviando…' após falha e só reabilita quando o servidor libera", () => {
+    const html = readFileSync(path.join(REPO, "painel", "index.html"), "utf8");
+    const fn = html.match(/function psSendButtonAfterFailure\([\s\S]*?\n\}\r?\n/);
+    assert.ok(fn, "psSendButtonAfterFailure");
+    const decide = new Function(`${fn[0]}; return psSendButtonAfterFailure;`)();
+    const now = Date.parse("2026-12-01T12:00:00Z");
+    // 132001 (template): recusa confirmada, nova tentativa imediata
+    assert.deepEqual(decide({ state: "failed", retryable: true, retryAt: null, metaCode: 132001 }, now), { disabled: false, text: "Tentar novamente" });
+    // temporária com prazo futuro / passado
+    assert.equal(decide({ state: "failed", retryable: true, retryAt: "2026-12-01T12:15:00Z" }, now).disabled, true);
+    assert.equal(decide({ state: "failed", retryable: true, retryAt: "2026-12-01T11:00:00Z" }, now).disabled, false);
+    // definitiva, indeterminada, conflito, conexão: travado, mas nunca "Enviando…"
+    for (const d of [{ state: "failed", retryable: false }, { state: "unknown" }, { error: "already_requested" }, null]) {
+      const s = decide(d, now);
+      assert.equal(s.disabled, true);
+      assert.doesNotMatch(s.text, /Enviando/);
+    }
+    // o caminho de falha aplica o estado ao botão
+    const send = html.match(/async function confirmPostSaleSend\([\s\S]*?\n\}\r?\n/)[0];
+    const failPath = send.slice(send.indexOf("// Falha:"));
+    assert.match(failPath, /sendBtn\.textContent = btnState\.text/);
+    assert.match(send, /if \(!ctx \|\| _psBusy\) return;/, "trava de clique duplo preservada");
+  });
+
   test("painel: sem nova coluna, textos exigidos e sem botão de 'não foi enviada'", () => {
     const html = readFileSync(path.join(REPO, "painel", "index.html"), "utf8");
     for (const constName of ["PF_COLS", "PJ_COLS"]) {
