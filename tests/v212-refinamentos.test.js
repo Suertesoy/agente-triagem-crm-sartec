@@ -542,3 +542,80 @@ describe("vários arquivos no mesmo turno", () => {
     assert.match(buildBriefingView(s).informacoes[0], /6 imagens — conferir no histórico; 6 não foram lidos pelo assistente/);
   });
 });
+
+// ── Lista escolar do site: formato atual × antigo (webhook e painel) ──────────
+const SITE_LIST_NOW = [
+  "Olá, Sartec! Sou Maria Teste.", "", "Organizei minha lista escolar pelo site da Sartec:", "", "[SITE_LISTA_ESCOLAR]", "",
+  "*WhatsApp:* (12) 99999-8888", "",
+  "*Lista 1 · Aluno Ficticio*", "Escola: Centro Educacional Azim", "Ano/Série: Infantil I", "Segmento: Educação Infantil",
+  "Ano letivo: 2026", "Preferência de cor: azul", "Observações: sem personagens", "Critério para o orçamento: Mais econômico", "",
+  "• 4x Caderno universitário 96 folhas (Capa dura)", "   Sugestão da escola: Tilibra",
+  "• 7x Lápis grafite nº 2", "   Sugestão da escola: Faber-Castell", "   Quantidade ajustada no site. Leitura inicial: 6.",
+  "• 2x Borracha branca (Sem capa)", "• 1x Apontador com depósito", "",
+  "*Lista 2 · Irma Ficticia*", "Escola: Centro Educacional Azim", "Ano/Série: 2º ano", "Critério para o orçamento: Mais econômico", "",
+  "• 3x Cola bastão 40 g", "",
+  "Podem montar o orçamento com opções econômicas disponíveis, respeitando as especificações da escola, e me enviar pelo WhatsApp? Se eu precisar de algo específico, combino por aqui.",
+].join("\n");
+
+// Funções do parser do painel, extraídas do HTML real (sem duplicar a lógica no teste).
+function panelFn(name) {
+  const i = PANEL.indexOf(`function ${name}(`);
+  return PANEL.slice(i, PANEL.indexOf("\n}\n", i) + 2);
+}
+const parseSiteSchoolList = new Function(
+  ["_sslField", "_sslParseItems", "_sslSplitItemObs", "_sslParseLooseItems", "parseSiteSchoolList"].map(panelFn).join("\n") + "\nreturn parseSiteSchoolList;",
+)();
+
+describe("lista escolar do site", () => {
+  test("webhook (parser ativo do [SITE_LISTA_ESCOLAR]): formato atual com duas listas, cor opcional, critério, sugestões e quantidade ajustada", async () => {
+    const phone = "+5512980000001";
+    await sendText(phone, SITE_LIST_NOW, { msgId: "sn1" });
+    const s = await getSession(phone);
+    const sl = s.schoolList;
+    assert.deepEqual([sl.studentName, sl.school, sl.grade], ["Aluno Ficticio", "Centro Educacional Azim", "Infantil I"]);
+    assert.deepEqual(sl.items, [
+      "4x Caderno universitário 96 folhas (Capa dura) — sugestão da escola: Tilibra",
+      "7x Lápis grafite nº 2 — sugestão da escola: Faber-Castell; quantidade ajustada no site (leitura inicial: 6)",
+      "2x Borracha branca (Sem capa)",
+      "1x Apontador com depósito",
+      "3x Cola bastão 40 g",
+    ]);
+    assert.match(sl.notes, /Preferência: azul/);
+    assert.match(sl.notes, /Obs: sem personagens/);
+    assert.match(sl.notes, /Critério: Mais econômico/);
+    assert.match(sl.notes, /Educação Infantil, ano letivo 2026/);
+    assert.match(sl.notes, /Irma Ficticia \(Centro Educacional Azim, 2º ano\)/);
+    assert.deepEqual([s.panelType, s.demandType, s.handoffDone], ["pj", "lista", true]);
+    assert.equal(anthropicSpy.calls.length, 0, "sem IA");
+  });
+
+  test("webhook: formato antigo continua (título de itens e rótulos antigos)", async () => {
+    const phone = "+5512980000002";
+    await sendText(phone, SCHOOL_LIST_MSG + "\n*Preferência de cor quando a lista não indicar:* verde\n*Critério para orçamento:* Mais econômico", { msgId: "so1" });
+    const sl = (await getSession(phone)).schoolList;
+    assert.deepEqual(sl.items.slice(0, 2), ["2x Caderno", "1x Estojo"]);
+    assert.match(sl.notes, /Preferência: verde/);
+    assert.match(sl.notes, /Critério: Mais econômico/);
+  });
+
+  test("painel: duas listas, segunda sem cor; sugestão da escola e quantidade ajustada nas observações do item", () => {
+    const r = parseSiteSchoolList(SITE_LIST_NOW);
+    assert.equal(r.lists.length, 2);
+    const [a, b] = r.lists;
+    assert.deepEqual([a.alunoNome, a.escola, a.anoSerie, a.segmento, a.anoLetivo, a.prefCor, a.obsCorModelo, a.prefOrcamento],
+      ["Aluno Ficticio", "Centro Educacional Azim", "Infantil I", "Educação Infantil", "2026", "azul", "sem personagens", "Mais econômico"]);
+    assert.deepEqual(a.items.map((i) => [i.qty, i.name, i.obs]), [
+      ["4", "Caderno universitário 96 folhas", ["Capa dura", "sugestão da escola: Tilibra"]],
+      ["7", "Lápis grafite nº 2", ["sugestão da escola: Faber-Castell", "quantidade ajustada no site (leitura inicial: 6)"]],
+      ["2", "Borracha branca", ["Sem capa"]],
+      ["1", "Apontador com depósito", []],
+    ]);
+    assert.equal(b.prefCor, "", "preferência de cor é opcional");
+    assert.deepEqual(b.items.map((i) => i.name), ["Cola bastão 40 g"]);
+  });
+
+  test("painel: formato antigo continua", () => {
+    const r = parseSiteSchoolList(SCHOOL_LIST_MSG);
+    assert.deepEqual(r.lists[0].items.map((i) => [i.qty, i.name]), [["2", "Caderno"], ["1", "Estojo"]]);
+  });
+});

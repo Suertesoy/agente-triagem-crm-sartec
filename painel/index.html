@@ -16377,6 +16377,12 @@ function _sslParseLooseItems(block) {
   for (const line of block.split("\n")) {
     const t = line.trim().replace(/^\*+|\*+$/g, "").trim();
     if (!t) continue;
+    // Detalhes do item anterior: sugestão da escola e quantidade ajustada no site.
+    const last = items[items.length - 1];
+    const sug = t.match(/^Sugestão da escola\s*:\s*(.+)/i);
+    if (sug && last) { last.obs.push("sugestão da escola: " + sug[1].trim()); continue; }
+    const adj = t.match(/^Quantidade ajustada no site\.?\s*Leitura inicial\s*:\s*(\d+)/i);
+    if (adj && last) { last.obs.push("quantidade ajustada no site (leitura inicial: " + adj[1] + ")"); continue; }
     const m = t.match(qtyRe);
     if (m) items.push(_sslSplitItemObs(m[1], m[2].trim()));
   }

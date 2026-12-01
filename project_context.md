@@ -168,32 +168,35 @@ O foco principal deste repositório continua sendo o MVP do CRM e do agente.
 
 ### 4.4 CONTRATO — Formato da mensagem de lista escolar do site
 
-A ferramenta de lista escolar do site (repo `sartecpapelaria`) envia ao WhatsApp uma mensagem no formato abaixo, que o painel extrai via `parseSiteSchoolList` (painel/index.html). Estrutura atual (exemplo anonimizado):
+A ferramenta de lista escolar do site (repo `sartecpapelaria`) envia ao WhatsApp uma mensagem no formato abaixo. Dois parsers leem o mesmo contrato: `extractSchoolListFromSiteText` (api/webhook.js, fluxo ativo: grava `session.schoolList`, usado no card e na API da conversa, sem IA) e `parseSiteSchoolList` (painel/index.html, visão por lista). Estrutura atual (exemplo fictício):
 
 ```text
-Olá, Sartec! Sou *NOME DO CLIENTE*.
+Olá, Sartec! Sou Maria Teste.
 
 Organizei minha lista escolar pelo site da Sartec:
 
 [SITE_LISTA_ESCOLAR]
-*WhatsApp:* (12) 91234-5678
 
-*Lista 1 · Nome do Aluno*
-Escola: Nome da Escola
-Ano/Série: 1º ano
-Segmento: Ensino Fundamental I
+*WhatsApp:* (12) 99999-8888
+
+*Lista 1 · Aluno Ficticio*
+Escola: Centro Educacional Azim
+Ano/Série: Infantil I
+Segmento: Educação Infantil
 Ano letivo: 2026
 Preferência de cor: azul
-Observações: neutros, sem desenhos
+Observações: sem personagens
 Critério para o orçamento: Mais econômico
 
-🔹 1x Caderno grande brochura (48 folhas, capa dura)
-🔹 2x Borracha branca
-🔹 3x Lápis grafite nº2
+• 4x Caderno universitário 96 folhas (Capa dura)
+   Sugestão da escola: Tilibra
+• 7x Lápis grafite nº 2
+   Sugestão da escola: Faber-Castell
+   Quantidade ajustada no site. Leitura inicial: 6.
+• 2x Borracha branca (Sem capa)
+• 1x Apontador com depósito
 
-A equipe pode conferir estoque, marcas e valores e me enviar o orçamento pelo WhatsApp?
-
-— Enviado pela ferramenta de lista escolar do site da Sartec
+Podem montar o orçamento com opções econômicas disponíveis, respeitando as especificações da escola, e me enviar pelo WhatsApp? Se eu precisar de algo específico, combino por aqui.
 ```
 
 Regras do contrato:
@@ -202,16 +205,21 @@ Regras do contrato:
 O marcador [SITE_LISTA_ESCOLAR] identifica a mensagem como lista do site.
 Cada lista é um bloco "*Lista N · Nome do Aluno*"; a mensagem pode ter vários blocos.
 Campos do cabeçalho: Escola, Ano/Série, Segmento, Ano letivo,
-Preferência de cor, Observações (opcional), Critério para o orçamento.
-Itens vêm direto após o cabeçalho, um por linha: "Nx Nome (observação)" —
-sem título de seção. A observação entre parênteses no fim do nome é extraída
-para o campo próprio de observações do item.
-O marcador visual antes do "Nx" (emoji) é ignorado pelo parser.
+Preferência de cor (opcional), Observações (opcional), Critério para o orçamento
+(novas solicitações: sempre "Mais econômico"). Não há personalização por item.
+Itens vêm direto após o cabeçalho, um por linha: "Nx Nome (especificação)" —
+sem título de seção. A especificação entre parênteses vai para as observações
+do item. Linhas seguintes "Sugestão da escola: X" e "Quantidade ajustada no
+site. Leitura inicial: N." pertencem ao item anterior.
+O marcador visual antes do "Nx" (•, emoji) é ignorado pelos parsers.
+A lista escolar do site vai para o painel PJ (panelType) sem alterar o perfil
+comercial do cliente (clientType).
 
 REGRA OBRIGATÓRIA: qualquer mudança no formato da mensagem do site DEVE ser
-acompanhada de atualização no parseSiteSchoolList (painel/index.html) e de
-teste com uma mensagem real do Redis. O parser aceita também os rótulos
-antigos (ex.: "*Itens que quero comprar:*") para manter mensagens antigas
+acompanhada de atualização dos DOIS parsers (api/webhook.js e painel/index.html)
+e de teste (tests/v212-refinamentos.test.js). Os parsers aceitam também os
+rótulos antigos (ex.: "*Itens que quero comprar:*", "Preferência de cor quando
+a lista não indicar", "Critério para orçamento") para manter mensagens antigas
 do histórico parseáveis.
 ```
 

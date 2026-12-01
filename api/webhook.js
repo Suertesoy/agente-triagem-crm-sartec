@@ -1678,6 +1678,27 @@ function _sslParseItemLines(block, startMarker, endMarker) {
   return items;
 }
 
+// Formato atual do site (sem o título "*Itens que quero comprar:*"): linhas
+// "• Nx Nome (especificação)" com detalhes nas linhas seguintes — "Sugestão da
+// escola: X" e "Quantidade ajustada no site. Leitura inicial: N." — que ficam
+// junto do item (mesma leitura do parser do painel).
+function _sslParseLooseItemLines(block) {
+  const items = [];
+  const qtyRe = /^[^\d]*(\d{1,3})\s*[xX]\s+(.+)/;
+  for (const line of block.split("\n")) {
+    const t = line.trim().replace(/^\*+|\*+$/g, "").trim();
+    if (!t) continue;
+    const last = items[items.length - 1];
+    const sug = t.match(/^Sugestão da escola\s*:\s*(.+)/i);
+    if (sug && last) { last.details.push(`sugestão da escola: ${sug[1].trim()}`); continue; }
+    const adj = t.match(/^Quantidade ajustada no site\.?\s*Leitura inicial\s*:\s*(\d+)/i);
+    if (adj && last) { last.details.push(`quantidade ajustada no site (leitura inicial: ${adj[1]})`); continue; }
+    const m = t.match(qtyRe);
+    if (m) items.push({ text: `${m[1]}x ${m[2].trim()}`, details: [] });
+  }
+  return items.map((i) => (i.details.length ? `${i.text} — ${i.details.join("; ")}` : i.text));
+}
+
 /**
  * Extração determinística (sem IA) de uma mensagem [SITE_LISTA_ESCOLAR].
  * O formato já é estruturado pelo próprio site, então regex é confiável aqui
@@ -1701,9 +1722,15 @@ function extractSchoolListFromSiteText(text) {
     const escola   = _sslField(block, "Escola");
     const serie    = _sslField(block, "Ano/Série") || _sslField(block, "Ano/Serie");
     const aluno    = _sslField(block, "Nome") || (alunoNomeM ? alunoNomeM[1].trim() : "");
-    const prefCor  = _sslField(block, "Preferência de cor quando a lista não indicar") || _sslField(block, "Preferencia de cor quando a lista nao indicar");
-    const obs      = _sslField(block, "Observações sobre cores/modelos") || _sslField(block, "Observacoes sobre cores/modelos");
-    const criterio = _sslField(block, "Preferência para o orçamento") || _sslField(block, "Critério para orçamento") || _sslField(block, "Criterio para orcamento");
+    // Rótulos antigos primeiro (mensagens antigas do histórico); depois os atuais do site.
+    const prefCor  = _sslField(block, "Preferência de cor quando a lista não indicar") || _sslField(block, "Preferencia de cor quando a lista nao indicar")
+                  || _sslField(block, "Preferência de cor") || _sslField(block, "Preferencia de cor");
+    const obs      = _sslField(block, "Observações sobre cores/modelos") || _sslField(block, "Observacoes sobre cores/modelos")
+                  || _sslField(block, "Observações") || _sslField(block, "Observacoes");
+    const criterio = _sslField(block, "Preferência para o orçamento") || _sslField(block, "Critério para orçamento") || _sslField(block, "Criterio para orcamento")
+                  || _sslField(block, "Critério para o orçamento") || _sslField(block, "Criterio para o orcamento");
+    const segmento  = _sslField(block, "Segmento");
+    const anoLetivo = _sslField(block, "Ano letivo");
 
     if (idx === 0) {
       studentName = aluno || null;
@@ -1713,11 +1740,13 @@ function extractSchoolListFromSiteText(text) {
     if (sourceBlocks.length > 1 && aluno) {
       notesParts.push(`${aluno}${escola ? ` (${escola}${serie ? ", " + serie : ""})` : ""}`);
     }
+    if (segmento || anoLetivo) notesParts.push([segmento, anoLetivo ? `ano letivo ${anoLetivo}` : ""].filter(Boolean).join(", "));
     if (prefCor)   notesParts.push(`Preferência: ${prefCor}`);
     if (obs)       notesParts.push(`Obs: ${obs}`);
     if (criterio)  notesParts.push(`Critério: ${criterio}`);
 
-    allItems.push(..._sslParseItemLines(block, "*Itens que quero comprar:*", "*Itens marcados como Não quero:*"));
+    const _oldItems = _sslParseItemLines(block, "*Itens que quero comprar:*", "*Itens marcados como Não quero:*");
+    allItems.push(...(_oldItems.length ? _oldItems : _sslParseLooseItemLines(block)));
   });
 
   return {
