@@ -412,7 +412,8 @@ describe("pós-venda — envio manual", () => {
     const { result, metaCalls } = await withMeta(acceptMeta(), () => callPostSale({ action: "preview", phone, resolutionId: id }));
     assert.equal(result.status, 200);
     assert.equal(result.body.preview.text, REVIEW_TEMPLATE_TEXT);
-    assert.equal(result.body.preview.buttonText, "Avaliar no Google");
+    assert.equal(result.body.preview.buttonText, null, "template sem botão: link no corpo");
+    assert.match(result.body.preview.text, /\n\nhttps:\/\/g\.page\/sartecpapelaria\/review\n\n/);
     assert.equal(result.body.preview.buttonUrl, REVIEW_URL);
     assert.equal(result.body.contactPreference.consent, "granted");
     assert.equal(metaCalls.length, 0);

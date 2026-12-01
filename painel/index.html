@@ -8470,7 +8470,7 @@ async function openPostSaleModal(prefix) {
     <h3 class="ps-modal-title" id="ps-modal-title">${PS_ICONS.star}Solicitar avaliação no Google</h3>
     <p class="ps-modal-sub">Cliente: <strong>${esc(p.clientName || ctx.clientName || "—")}</strong></p>
     <div class="ps-preview">
-      <div class="ps-preview-bubble">${esc(p.text || "")}<div class="ps-preview-btn">${PS_ICONS.link}${esc(p.buttonText || "")}</div></div>
+      <div class="ps-preview-bubble">${esc(p.text || "")}${p.buttonText ? `<div class="ps-preview-btn">${PS_ICONS.link}${esc(p.buttonText)}</div>` : ""}</div>
     </div>
     <p class="ps-modal-note">O atendimento continuará resolvido.</p>
     ${blockedMsg ? `<div class="ps-modal-warn">${esc(blockedMsg)}</div>` : ""}
