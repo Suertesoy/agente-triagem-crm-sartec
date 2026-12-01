@@ -13,9 +13,9 @@
 import Anthropic from "@anthropic-ai/sdk";
 import Redis from "ioredis";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { uploadMedia, getMediaUrl } from "./_lib/media-storage.js";
+import { uploadMedia, getMediaUrl, downloadMedia as downloadStoredMedia } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
-import { scheduleBurst } from "../lib/agent-burst.js";
+import { scheduleBurst, clearBurst, extendBurstForIncomingMedia } from "../lib/agent-burst.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
 import {
   getResolvedReturnMode, resetToNewCycle, reopenForHuman, markTriageVisible,
@@ -40,7 +40,7 @@ import {
   deriveAttendanceState, publicReplyAllowed, ownershipFingerprint, mergeLiveOwnership, ATTENDANCE_STATES,
 } from "../lib/agent/v2/attendance.js";
 import { PROMPT_VERSION as V2_PROMPT_VERSION } from "../lib/agent/v2/prompt.js";
-import { cycleClientTexts } from "../lib/agent/v2/context.js";
+import { cycleClientTexts, pendingClientMessages } from "../lib/agent/v2/context.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
 import { mergeItems, cycleItems, formatItem } from "../lib/agent/briefing.js";
 import { EXCEPTIONS_SETTING_KEY } from "../lib/agent/calendar/store-hours.js";
@@ -1132,6 +1132,41 @@ function pendingUserTurn(session) {
 }
 
 /**
+ * Mídia chegando (download/transcrição em andamento): se o cliente tem um turno
+ * agrupado pendente, adia o fechamento para não responder antes de o arquivo
+ * entrar no histórico. Melhor esforço: falha aqui nunca bloqueia a mensagem.
+ */
+async function holdBurstForIncomingMedia(phone) {
+  try {
+    await withSessionLock(getRedis(), phone, () => extendBurstForIncomingMedia(getRedis(), phone));
+  } catch (e) {
+    console.error(`[Burst] ⚠️ não foi possível adiar o turno pela mídia ${phoneRef(phone)}: ${e.message}`);
+  }
+}
+
+/**
+ * Turno agrupado (sweep): a foto/PDF mais recente do turno pendente, para a IA
+ * ler o arquivo junto com o texto (antes ela só via "[arquivo enviado]").
+ * Falha ao recuperar → mediaReadable=false: a política encaminha à equipe
+ * ("midia_nao_interpretada") em vez de responder como se o pedido estivesse completo.
+ */
+async function loadPendingTurnMediaV2(session) {
+  const m = pendingClientMessages(session).filter((x) => x.mediaType === "image" || x.mediaType === "document").at(-1);
+  if (!m) return { mediaPayload: null, mediaReadable: null };
+  const mimeType = m.mediaMimeType || (m.mediaType === "document" ? "application/pdf" : "image/jpeg");
+  try {
+    if (m.mediaData) return { mediaPayload: { mimeType, base64: m.mediaData }, mediaReadable: true };
+    if (m.mediaStorageKey) {
+      const buf = await downloadStoredMedia(m.mediaStorageKey);
+      return { mediaPayload: { mimeType, base64: Buffer.from(buf).toString("base64") }, mediaReadable: true };
+    }
+  } catch (e) {
+    console.error(`[BurstSweep] ⚠️ mídia do turno indisponível: ${e.message}`);
+  }
+  return { mediaPayload: null, mediaReadable: false };
+}
+
+/**
  * PF identificado (botão ou sinal textual).
  *  - Cliente ainda não pediu nada → 1 mensagem curta determinística; a triagem
  *    normal (com burst) segue depois.
@@ -1143,9 +1178,15 @@ async function handlePfGreeting(session, phone) {
   session.clientType = "pf";
   if (isConversationalV2Enabled()) {
     // V2: a IA responde ao que o cliente já pediu (antes do clique) ou faz a abertura — sem saudação fixa.
+    // Sem resposta imediata ao clique: o cliente tem espaço para escrever. O turno
+    // agrupado (burst) responde depois da pausa, já com o que ele disse antes,
+    // durante ou depois da escolha — ou com uma pergunta curta, se não disse nada.
     const pending = pendingUserTurn(session);
     if (pending.hasMedia || isSubstantiveText(pending.text)) markTriageVisible(session);
-    return runConversationalTurnV2(phone, session, { events: ["o cliente se identificou como Pessoa física"] });
+    await saveSession(phone, session);
+    await scheduleBurst(getRedis(), phone);
+    console.log(`[Burst] ⏳ PF selecionado — aguardando o cliente ${phoneRef(phone)}`);
+    return null;
   }
 
   const pending = pendingUserTurn(session);
@@ -1272,9 +1313,10 @@ async function classifyPfPjAndRespond(session, phone, textToCheck, contentForHis
  * Pós-handoff nunca precisa agendar — o agente já está em silêncio.
  */
 function shouldDeferForBurst(session) {
-  if (session.handoffDone) return false;
-  if (session.clientType === "pj") return false;
-  return true;
+  if (!session.handoffDone) return session.clientType !== "pj"; // PJ: encaminhamento imediato
+  // V2: já encaminhada e aguardando a equipe (a IA ainda pode falar): as mensagens
+  // também são agrupadas, em vez de uma chamada ao modelo por fragmento.
+  return isConversationalV2Enabled() && publicReplyAllowed(deriveAttendanceState(session).state);
 }
 
 function hasMedia(msg) {
@@ -2413,12 +2455,17 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   const _trigger = deterministicHandoffTrigger(textToCheck, { explicitHuman: _explicitHuman });
   if (shouldDeferForBurst(session) && !_trigger) {
     // Pedido já completo (texto substantivo ou mídia): espera menos que um turno fragmentado.
-    await scheduleBurst(getRedis(), phone, Date.now(), { fast: Boolean(mediaPayload) || isSubstantiveText(textToCheck) });
+    await scheduleBurst(getRedis(), phone, Date.now(), {
+      fast: Boolean(mediaPayload) || isSubstantiveText(textToCheck), postHandoff: Boolean(session.handoffDone),
+    });
     console.log(`[Burst] ⏳ agregando turno +${phone}`);
     return null;
   }
   // ──────────────────────────────────────────────────────────────────────────
 
+  // Resposta imediata (pedido de humano, reclamação, urgência): este turno já cobre as
+  // mensagens agrupadas até aqui — o sweep não responde a elas de novo.
+  await clearBurst(getRedis(), phone);
   return runAgentCompletion(phone, session, { textToCheck, mediaPayload, resolvedMode: _resolvedMode, forcedTrigger: _trigger });
   });
 }
@@ -3447,6 +3494,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             let _transcriptionFailed = false;
             let _transcriptionSkipped = !_needsTranscription;
             try {
+              await holdBurstForIncomingMedia(from);
               const _audioMedia = await downloadMedia(message.audio.id);
               _audioMimeType    = _audioMedia.mimeType;
               _audioBase64      = _audioMedia.base64;
@@ -3628,6 +3676,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
                 return null;
               }
 
+              await clearBurst(getRedis(), from);
               return runAgentCompletion(from, session, { textToCheck: _audioTranscription, forcedTrigger: _audioTrigger });
             });
 
@@ -3638,6 +3687,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
           // ── IMAGEM — baixa, sobe para R2 e envia para Claude ─
           if (type === "image") {
             try {
+              await holdBurstForIncomingMedia(from);
               const media   = await downloadMedia(message.image.id);
               const caption = message.image.caption || "";
               console.log(`[webhook/media] image received id=${message.image.id} mime=${media.mimeType} size=${media.buffer.byteLength}`);
@@ -3667,6 +3717,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
           // ── PDF — sobe para R2 e envia para Claude processar ─
           if (type === "document" && message.document?.mime_type === "application/pdf") {
             try {
+              await holdBurstForIncomingMedia(from);
               const media = await downloadMedia(message.document.id);
               // BUG2 FIX: pass filename in meta so it gets persisted in history
               const pdfMeta = {
@@ -4181,5 +4232,5 @@ export {
   pendingUserTurn, commitHandoff, recoverFromAgentError, HandoffPersistError,
   detectExplicitHumanRequest,
   // agente conversacional V2
-  planConversationalTurnV2, applyConversationalTurnV2,
+  planConversationalTurnV2, applyConversationalTurnV2, loadPendingTurnMediaV2,
 };

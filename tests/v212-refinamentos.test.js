@@ -212,3 +212,197 @@ describe("Almoço PJ", () => {
     assert.deepEqual([s.clientType, s.handoffDone, s.handoffReason], ["pj", true, "pj"]);
   });
 });
+
+// ── Agrupamento de mensagens fragmentadas (burst) ─────────────────────────────
+import { postWebhook, imageWebhookBody, documentWebhookBody } from "./helpers/harness.js";
+import { getBurstConfig, scheduleBurst, extendBurstForIncomingMedia, getBurstRecord } from "../lib/agent-burst.js";
+// Import dinâmico: o webhook precisa ser carregado depois dos mocks registrados pelo harness.
+const { loadPendingTurnMediaV2 } = await import(new URL("../api/webhook.js", import.meta.url).href);
+
+// Mídia simulada: o tipo vem do prefixo do mediaId; a transcrição do áudio é fixa.
+const harnessFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  const r = await harnessFetch(url, opts); // mantém o registro de chamadas do harness
+  const u = String(url);
+  if (u.includes("graph.facebook.com/v19.0/")) {
+    const id = u.split("/").pop();
+    const mime = id.startsWith("pdf_") ? "application/pdf" : id.startsWith("img_") ? "image/jpeg" : "audio/ogg";
+    return { ok: true, json: async () => ({ url: "https://fake-media.local/download", mime_type: mime }) };
+  }
+  if (u.includes("api.openai.com")) return { ok: true, text: async () => "é a lista do terceiro ano" };
+  return r;
+};
+process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || "sk-test-fake";
+
+const lastUserBlock = (params) => params.messages[0].content.at(-1).text;
+const mediaBlocks = (params) => params.messages[0].content.filter((b) => b.type === "image" || b.type === "document").map((b) => b.type);
+const sendPdf = (phone, msgId) => postWebhook(documentWebhookBody(phone, { msgId, mediaId: `pdf_${msgId}`, filename: "lista.pdf", mimeType: "application/pdf" }));
+const sendImg = (phone, msgId) => postWebhook(imageWebhookBody(phone, { msgId, mediaId: `img_${msgId}` }));
+
+describe("agrupamento (burst)", () => {
+  test("intervalos: 15s de silêncio desde a última mensagem, teto de 90s", () => {
+    delete process.env.AGENT_BURST_QUIET_MS; delete process.env.AGENT_BURST_MAX_MS;
+    assert.deepEqual(getBurstConfig(), { quietMs: 15000, maxMs: 90000 });
+    process.env.AGENT_BURST_QUIET_MS = "30"; process.env.AGENT_BURST_MAX_MS = "300";
+  });
+
+  test("teto: mensagens contínuas não adiam além do limite máximo", async () => {
+    const t0 = 1_000_000;
+    let rec;
+    for (let i = 0; i < 30; i++) rec = await scheduleBurst(rawClient, "+5512940000099", t0 + i * 20);
+    assert.equal(rec.dueAt, t0 + 300);
+  });
+
+  test("saudação + pedido + lista escolar + PDF: nada responde aos fragmentos; uma única chamada com tudo, em ordem, e o PDF anexado", async () => {
+    const phone = "+5512940000001";
+    const seen = script(turn({ intencao: "orcamento_lista", acao: "encaminhar_humano", motivo: "orcamento_lista", resposta: "Recebi a lista, já passei para a equipe montar o orçamento." }));
+    const hi = await sendText(phone, "Olá, tudo bem?", { msgId: "f1" });
+    assert.equal(outboundMessages(hi.calls)[0]?.type, "interactive", "botões PF/PJ preservados");
+    for (const [i, t] of ["Queria fazer um orçamento.", "É da lista escolar da minha filha."].entries()) {
+      assert.deepEqual(sentBodies((await sendText(phone, t, { msgId: `f${i + 2}` })).calls), []);
+    }
+    assert.deepEqual(sentBodies((await sendPdf(phone, "f4")).calls), []);
+    assert.equal(seen.length, 0, "nenhuma chamada ao Haiku antes da pausa");
+    await sleep(70);
+    const sw = await callBurstSweep();
+    assert.equal(sentBodies(sw.calls).length, 1);
+    assert.equal(seen.length, 1, "uma chamada para o turno inteiro");
+    const txt = lastUserBlock(seen[0]);
+    const a = txt.indexOf("Queria fazer um orçamento"), b = txt.indexOf("lista escolar da minha filha"), c = txt.indexOf("lista.pdf");
+    assert.ok(a > -1 && b > a && c > b, "ordem e autoria preservadas");
+    assert.deepEqual(mediaBlocks(seen[0]), ["document"], "o PDF vai junto para a IA ler");
+    assert.equal((await getSession(phone)).handoffDone, true);
+    assert.deepEqual(sentBodies((await callBurstSweep()).calls), [], "sem resposta duplicada");
+    assert.equal(seen.length, 1, "sem processamento duplicado");
+  });
+
+  test("seleção PF: sem resposta imediata; o cliente explica e a resposta sai depois da pausa, com o contexto todo", async () => {
+    const phone = "+5512940000002";
+    const seen = script(turn({ perfil: "pf", resposta: "Pode mandar a lista que eu organizo para a equipe." }));
+    await sendText(phone, "Boa tarde", { msgId: "s1" });
+    const click = await sendInteractiveButton(phone, { id: "client_type_pf", msgId: "s2" });
+    assert.deepEqual(sentBodies(click.calls), [], "o clique não dispara resposta");
+    await sendText(phone, "preciso orçar a lista do meu filho", { msgId: "s3" });
+    await sendImg(phone, "s4");
+    assert.equal(seen.length, 0);
+    await sleep(70);
+    const sw = await callBurstSweep();
+    assert.equal(sentBodies(sw.calls).length, 1);
+    assert.equal(seen.length, 1);
+    assert.match(lastUserBlock(seen[0]), /Pessoa física[\s\S]*preciso orçar a lista/);
+    assert.deepEqual(mediaBlocks(seen[0]), ["image"], "texto seguido de imagem: a imagem vai junto");
+    assert.equal((await getSession(phone)).clientType, "pf");
+  });
+
+  test("seleção PF sem pedido: depois da pausa, uma única resposta (a IA faz a pergunta curta)", async () => {
+    const phone = "+5512940000003";
+    const seen = script(turn({ perfil: "pf", resposta: "Oi! Como posso ajudar?" }));
+    await sendText(phone, "oi", { msgId: "q1" });
+    await sendInteractiveButton(phone, { id: "client_type_pf", msgId: "q2" });
+    await sleep(70);
+    assert.deepEqual(sentBodies((await callBurstSweep()).calls), ["Oi! Como posso ajudar?"]);
+    assert.equal(seen.length, 1);
+  });
+
+  test("texto seguido de áudio: a transcrição entra no mesmo turno", async () => {
+    const phone = "+5512940000004";
+    const seen = script(turn({ resposta: "Certo, vou organizar." }));
+    await sendText(phone, "queria um orçamento de material", { msgId: "a1" });
+    await sendAudio(phone, { msgId: "a2", mediaId: "aud_a2" });
+    await sleep(70);
+    await callBurstSweep();
+    assert.equal(seen.length, 1);
+    assert.match(lastUserBlock(seen[0]), /queria um orçamento de material[\s\S]*é a lista do terceiro ano/);
+  });
+
+  test("mídia chegando: o turno pendente é adiado (nova geração); sem turno, nada é criado", async () => {
+    assert.equal(await extendBurstForIncomingMedia(rawClient, "+5512940000098", 1000), null);
+    assert.equal(await getBurstRecord(rawClient, "+5512940000098"), null);
+    const rec = await scheduleBurst(rawClient, "+5512940000097", 1000);
+    const ext = await extendBurstForIncomingMedia(rawClient, "+5512940000097", 1020);
+    assert.equal(ext.generation, rec.generation + 1);
+    assert.equal(ext.dueAt, 1050);
+    assert.ok(ext.mediaInFlightAt);
+  });
+
+  test("falha ao recuperar a mídia do turno: mediaReadable=false (encaminha, não responde como completo)", async () => {
+    const session = { history: [{ role: "user", content: "", mediaType: "document", mediaStorageKey: "chave-invalida", createdAt: new Date().toISOString() }] };
+    assert.deepEqual(await loadPendingTurnMediaV2(session), { mediaPayload: null, mediaReadable: false });
+    assert.deepEqual(await loadPendingTurnMediaV2({ history: [{ role: "user", content: "oi" }] }), { mediaPayload: null, mediaReadable: null });
+  });
+
+  test("mensagem nova durante a geração: a resposta velha é descartada e o turno seguinte responde a tudo, uma vez", async () => {
+    const phone = "+5512940000005";
+    let injected = false;
+    const seen = [];
+    anthropicSpy.setResponder(async (params) => {
+      if (!params.tools) return anthropicSpy.textResponse("{}");
+      seen.push(params);
+      if (!injected) { injected = true; await sendText(phone, "ah, e também uma mochila", { msgId: "g2" }); }
+      return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: turn({ resposta: `resposta ${seen.length}` }) }], usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "tool_use" };
+    });
+    await sendText(phone, "quero um caderno universitário", { msgId: "g1" });
+    await sleep(70);
+    assert.deepEqual(sentBodies((await callBurstSweep()).calls), [], "resultado obsoleto descartado");
+    await sleep(70);
+    assert.deepEqual(sentBodies((await callBurstSweep()).calls), ["resposta 2"]);
+    assert.match(lastUserBlock(seen[1]), /caderno universitário[\s\S]*mochila/);
+  });
+
+  test("pedido explícito de humano com turno pendente: encaminha na hora e o sweep não responde de novo", async () => {
+    const phone = "+5512940000006";
+    const seen = script(turn({ intencao: "pedido_humano", acao: "encaminhar_humano", motivo: "pedido_humano", resposta: "Vou passar você para a equipe continuar por aqui." }));
+    await sendText(phone, "quero um orçamento de cadernos", { msgId: "h1" });
+    const now = await sendText(phone, "quero falar com um atendente", { msgId: "h2" });
+    assert.equal(sentBodies(now.calls).length, 1, "encaminhamento imediato, uma resposta");
+    await sleep(70);
+    assert.deepEqual(sentBodies((await callBurstSweep()).calls), []);
+    assert.equal(seen.length, 1);
+    assert.equal((await getSession(phone)).handoffDone, true);
+  });
+
+  test("aguardando a equipe: fragmentos viram uma chamada; se um atendente assume antes da pausa, nada sai", async () => {
+    const phone = "+5512940000007";
+    await forceSetSession(phone, (s) => Object.assign(s, {
+      clientType: "pf", handoffDone: true, status: "aguardando_humano", handoffAt: ago(30), handoffReason: "estoque_preco",
+      handoff: { reason: "estoque_preco", priority: "normal", requestedAt: ago(30) }, currentCycleStartedAt: ago(40),
+      history: [{ role: "user", content: "tem caderno A3?", createdAt: ago(31) }],
+    }));
+    const seen = script(turn({ intencao: "complemento_informacao", responder: false }));
+    await sendText(phone, "capa preta", { msgId: "w1" });
+    await sendText(phone, "e 2 unidades", { msgId: "w2" });
+    assert.equal(seen.length, 0);
+    await sleep(70);
+    await callBurstSweep();
+    assert.equal(seen.length, 1, "uma chamada para os dois fragmentos");
+
+    await sendText(phone, "e uma régua", { msgId: "w3" });
+    const raw = JSON.parse(await rawClient.get(`sartec:${phone}`));
+    raw.activeAttendant = { id: "x", name: "Atendente Fictícia" };
+    raw.activeAttendantAt = new Date().toISOString();
+    await rawClient.set(`sartec:${phone}`, JSON.stringify(raw));
+    await sleep(70);
+    assert.deepEqual(sentBodies((await callBurstSweep()).calls), []);
+    assert.equal(seen.length, 1, "posse humana: sem chamada ao modelo");
+  });
+});
+
+// ── Integração com o site (catálogo e triagem escolar) ────────────────────────
+import { SCHOOL_LIST_MSG, PF_CATALOG_MSG, EXPECTED_CATALOG_REPLY } from "./helpers/harness.js";
+describe("solicitações do site", () => {
+  test("catálogo continua com o encaminhamento direto (sem burst, sem IA)", async () => {
+    const phone = "+5512950000001";
+    const { calls } = await sendText(phone, PF_CATALOG_MSG(), { msgId: "site1" });
+    assert.deepEqual(sentBodies(calls), [EXPECTED_CATALOG_REPLY]);
+    assert.equal(anthropicSpy.calls.filter((c) => c.tools).length, 0);
+  });
+
+  test("lista escolar do site sem personalização individual continua reconhecida", async () => {
+    const phone = "+5512950000002";
+    assert.doesNotMatch(SCHOOL_LIST_MSG, /personaliza/i);
+    const { calls } = await sendText(phone, SCHOOL_LIST_MSG, { msgId: "site2" });
+    assert.equal(sentBodies(calls).length, 1);
+    const s = await getSession(phone);
+    assert.equal(s.handoffDone, true);
+  });
+});

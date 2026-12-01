@@ -23,20 +23,20 @@ describe("lib/agent-burst.js", () => {
     delete process.env.AGENT_BURST_MAX_MS;
   });
 
-  test("defaults: quietMs=60000 maxMs=180000 quando env não configurada", () => {
+  test("defaults: quietMs=15000 maxMs=90000 quando env não configurada (V2.1.2)", () => {
     delete process.env.AGENT_BURST_QUIET_MS;
     delete process.env.AGENT_BURST_MAX_MS;
     const cfg = getBurstConfig();
-    assert.equal(cfg.quietMs, 60000);
-    assert.equal(cfg.maxMs, 180000);
+    assert.equal(cfg.quietMs, 15000);
+    assert.equal(cfg.maxMs, 90000);
   });
 
   test("env inválida (0, negativo, NaN) cai no default seguro", () => {
     process.env.AGENT_BURST_QUIET_MS = "0";
     process.env.AGENT_BURST_MAX_MS = "not-a-number";
     const cfg = getBurstConfig();
-    assert.equal(cfg.quietMs, 60000);
-    assert.equal(cfg.maxMs, 180000);
+    assert.equal(cfg.quietMs, 15000);
+    assert.equal(cfg.maxMs, 90000);
     delete process.env.AGENT_BURST_QUIET_MS;
     delete process.env.AGENT_BURST_MAX_MS;
   });

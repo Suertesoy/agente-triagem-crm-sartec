@@ -326,8 +326,11 @@ describe("Posse do atendimento humano", () => {
     s = await getSession(phone);
     assert.equal(deriveAttendanceState(s).state, ATTENDANCE_STATES.RETURNED);
     script(turn({ intencao: "duvida_informacao", resposta: "Você pode pagar com PIX, dinheiro, débito ou crédito.", fatos_usados: ["pagamento"] }));
+    // V2.1.2: devolvida ao agente, a resposta sai pelo turno agrupado (sweep).
     const r2 = await sendText(phone, "posso pagar no pix?", { msgId: "own2" });
-    assert.equal(texts(r2.calls).length, 1, "devolvida ao agente: a IA volta a responder");
+    assert.deepEqual(texts(r2.calls), []);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(texts((await callBurstSweep()).calls).length, 1, "devolvida ao agente: a IA volta a responder");
   });
 });
 
@@ -386,6 +389,8 @@ describe("Integridade do briefing", () => {
       briefing: { pedido_atual: "Lista do 3º ano", informacoes_coletadas: ["Retira na loja"], pendencias: [] } }));
     const r = await sendText(phone, "o lápis de cor é de 24 cores, e eu retiro aí", { msgId: "sil1" });
     assert.deepEqual(texts(r.calls), []);
+    await new Promise((res) => setTimeout(res, 70));
+    assert.deepEqual(texts((await callBurstSweep()).calls), [], "turno agrupado, silêncio público");
     const a = await invoke(conversationHandler, { method: "GET", headers: await newAuthHeaders(), query: { phone } });
     const b = await invoke(conversationHandler, { method: "GET", headers: await newAuthHeaders(), query: { phone } });
     assert.deepEqual(a._body.briefing, b._body.briefing);
