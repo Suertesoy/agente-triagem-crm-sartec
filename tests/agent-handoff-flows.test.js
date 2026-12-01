@@ -204,7 +204,7 @@ describe("caso Eduarda (sintético) — retorno depois de resolvido, com reclama
 
     const after = await queueEntry(phone);
     assert.equal(after.handoffPriority, "alta");
-    assert.ok(after.tags.includes("Urgente"));
+    assert.ok(!after.tags.includes("Urgente"), "V2.1: urgência não vira selo no card");
 
     // Nada do ciclo anterior se perdeu.
     const s = await getSession(phone);
@@ -525,7 +525,7 @@ describe("necessidade de humano clara já na 1ª mensagem", () => {
     assert.deepEqual(texts(r.calls), ["Sinto muito pelo transtorno. Registrei sua solicitação com urgência e já chamei a equipe 🤝"]);
     const card = await queueEntry(phone);
     assert.equal(card.handoffPriority, "alta");
-    assert.deepEqual(card.tags, ["Reclamação", "Urgente"]);
+    assert.deepEqual(card.tags, ["Reclamação"], "V2.1: urgência não vira selo no card");
   });
 
   test("mensagem comum de contato novo continua mostrando os botões PF/PJ", async () => {

@@ -169,7 +169,8 @@ describe("decisão estruturada (ferramenta registrar_decisao)", () => {
   test("a ferramenta exige acao e resumo, e lista todos os motivos", () => {
     assert.equal(DECISION_TOOL.name, DECISION_TOOL_NAME);
     assert.deepEqual(DECISION_TOOL.input_schema.required, ["acao", "resumo"]);
-    assert.deepEqual(DECISION_TOOL.input_schema.properties.motivo.enum, HANDOFF_REASONS);
+    // V1 inalterado: todos os motivos, exceto "fornecedor" (exclusivo do agente V2).
+    assert.deepEqual(DECISION_TOOL.input_schema.properties.motivo.enum, HANDOFF_REASONS.filter((r) => r !== "fornecedor"));
   });
   const resp = (input) => ({ content: [{ type: "tool_use", name: DECISION_TOOL_NAME, input }] });
   test("extrai e normaliza a decisão", () => {

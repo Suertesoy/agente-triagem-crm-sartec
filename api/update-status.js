@@ -6,7 +6,8 @@
 import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
-import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
+import { ACTORS, ensureCycle, flushEvents, recordEvent } from "../lib/agent/events.js";
+import { applyStageColor } from "../lib/agent/card-color.js";
 import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
 
 let redisClient = null;
@@ -61,6 +62,10 @@ async function handler(req, res) {
 
       session.pipelineStatus = pipelineStatus;
       session.clientType     = type;
+      // V2.1: movimentação humana define a cor do card pela etapa (prevalece
+      // sobre a cor inicial da IA neste ciclo; persiste para todos os atendentes).
+      ensureCycle(session);
+      applyStageColor(session, pipelineStatus, { by: "panel" });
 
       // Reabrir: se estava resolvido/triagem_incompleta e voltou ao pipeline ativo
       if (

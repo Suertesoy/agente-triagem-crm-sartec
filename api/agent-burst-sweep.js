@@ -47,7 +47,13 @@ import {
   commitHandoff,
   pendingUserTurn,
   detectExplicitHumanRequest,
+  planConversationalTurnV2,
+  applyConversationalTurnV2,
 } from "./webhook.js";
+import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
+import { ownershipFingerprint } from "../lib/agent/v2/attendance.js";
+import { applyAiInitialColor } from "../lib/agent/card-color.js";
+import { cycleClientTexts } from "../lib/agent/v2/context.js";
 
 // Turno que ficou pendente além disso (cron parado) não recebe resposta tardia
 // com contexto velho: vai direto para a fila humana.
@@ -93,6 +99,11 @@ async function closeBurst(redis, phone, now) {
       return { kind: "stale_to_human" };
     }
 
+    if (isConversationalV2Enabled()) {
+      // V2: o contexto é montado a partir desta mesma sessão, fora do lock (fase 2).
+      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session };
+    }
+
     const prep = await prepareAgentCall(phone, session, {});
     if (!prep.messages) {
       await clearBurst(redis, phone);
@@ -107,6 +118,7 @@ async function closeBurst(redis, phone, now) {
       attempts: fresh.attempts || 0,
     };
   });
+  if (plan.kind === "run_v2") return closeBurstV2(redis, phone, plan);
   if (plan.kind !== "run") return plan.kind;
 
   // ── Fase 2 (sem lock): modelo ──────────────────────────────────────────────
@@ -165,6 +177,43 @@ async function closeBurst(redis, phone, now) {
 }
 
 /**
+ * Fechamento do turno no agente conversacional V2: modelo FORA do lock; ações,
+ * verificação e gravação DENTRO do lock, descartando o resultado se chegou
+ * mensagem nova ou se um atendente assumiu durante a chamada.
+ */
+async function closeBurstV2(redis, phone, plan) {
+  const v2 = await planConversationalTurnV2(phone, plan.session, {});
+  if (v2.error) {
+    const attempts = await recordBurstAttempt(redis, phone);
+    console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${v2.error.message}`);
+    if (attempts < MAX_ATTEMPTS) return "retry";
+  }
+  const applied = await withSessionLock(redis, phone, async () => {
+    const rec = await getBurstRecord(redis, phone);
+    if (!rec) return { discarded: "burst_gone" };
+    const session = await loadSession(phone);
+    if (session.handoffDone && !v2.error) {
+      await clearBurst(redis, phone);
+      return { discarded: "already_handled" };
+    }
+    if (rec.generation !== plan.generation || session.history.length !== plan.histLen) return { discarded: "stale_result" };
+    if (ownershipFingerprint(session) !== v2.startedFingerprint) {
+      await clearBurst(redis, phone);
+      return { discarded: "ownership_changed" };
+    }
+    const reply = await applyConversationalTurnV2(phone, session, v2);
+    await clearBurst(redis, phone);
+    return { reply };
+  });
+  if (applied.discarded) {
+    console.log(`[BurstSweep] ↩️ resultado V2 descartado +${phone}: ${applied.discarded}`);
+    return "discarded";
+  }
+  if (applied.reply) await dispatchAgentReply(phone, applied.reply);
+  return v2.error ? "escalated" : "processed";
+}
+
+/**
  * Marca como "triagem_incompleta" as conversas ativas paradas há > 5 min.
  * Roda no máximo a cada ~4 min (SET NX), POR BAIXO do lock de cada sessão.
  */
@@ -205,6 +254,20 @@ async function markStaleTriage(redis, now) {
         if ((session.status || "ativo") !== "ativo" || session.handoffDone || session.outOfScopeOnly) return;
         const lastAct = session.lastActivityAt ? new Date(session.lastActivityAt).getTime() : null;
         if (!lastAct || Date.now() - lastAct <= TRIAGE_INACTIVE_MS) return;
+        // V2.1.1: o agente perguntou se a pessoa queria incluir mais itens e ela não
+        // respondeu — o pedido já organizado vai para a equipe (sem mensagem ao cliente).
+        const pc = session.pendingConsolidation;
+        if (pc && (pc.cycleId || null) === (session.cycleId || null)) {
+          applyAiInitialColor(session, pc.cor_inicial, { clientMessages: cycleClientTexts(session) });
+          delete session.pendingConsolidation;
+          recordEvent(session, "consolidation_timeout", { actor: ACTORS.system(), rounds: pc.rounds || 0 });
+          await commitHandoff(phone, session, {
+            reason: pc.reason || "estoque_preco", trigger: "consolidation_timeout", noMessage: true,
+            summary: session.agentSummary || undefined, items: session.agentItems || [],
+          });
+          marked++;
+          return;
+        }
         session.status = "triagem_incompleta";
         session.triageVisible = true;
         recordEvent(session, "triage_incomplete", { actor: ACTORS.system(), reason: "inactive_5min" });

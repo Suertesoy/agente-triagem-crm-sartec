@@ -7,6 +7,7 @@ import Redis from "ioredis";
 import { getMediaUrl } from "./_lib/media-storage.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
+import { buildBriefingView } from "../lib/agent/briefing.js";
 
 let redisClient = null;
 
@@ -237,6 +238,11 @@ async function handler(req, res) {
       pipelineStatus: session.pipelineStatus || "novo",
       handoffAt:      session.handoffAt      || null,
       status:         session.status         || "ativo",
+      // V2.1: briefing do atendimento (sem alertas e sem horário de atualização)
+      cycleId:        session.cycleId        || null,
+      briefing:       buildBriefingView(session),
+      // Encaminhamento feito pela IA/sistema neste ciclo (o painel mostra a janela do briefing uma vez por encaminhamento)
+      handoffId:      session.handoffDone && session.handoff?.id ? session.handoff.id : null,
       // Campos do card
       dataLimite:     session.dataLimite     || "",
       formaEntrega:   session.formaEntrega   || "",

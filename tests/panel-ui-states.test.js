@@ -24,9 +24,8 @@ describe("painel — estados de triagem e selos", () => {
     assert.match(html, /Em triagem/);
   });
 
-  test("selos de motivo/urgência/retorno vêm de c.tags", () => {
-    assert.match(html, /\(c\.tags \|\| \[\]\)\.map/);
-    assert.match(html, /tag-urgente/);
+  test("selos de motivo/retorno vêm de c.tags; V2.1: 'Urgente' nunca vira selo", () => {
+    assert.match(html, /\(c\.tags \|\| \[\]\)\.filter\(t => t !== "Urgente"\)\.map/);
     assert.match(html, /tag-retorno/);
   });
 

@@ -731,10 +731,12 @@
     .card.resolvido .card-title { cursor: default; user-select: text; }
     .card.card-finalizado { background: #e8f3ee; border-color: rgba(22,163,74,.55); }
     .card.card-critica   { background: #fff4f4; border-color: rgba(220,38,38,.44); }
-    .card.pri-alta       { background: #fff4f4; border-color: rgba(220,38,38,.44); }
+    .card.pri-alta,
+    .card.card-cor-vermelho { background: #fff4f4; border-color: rgba(220,38,38,.44); }
     .card.urgent         { background: #fff4f4; border-color: rgba(220,38,38,.30); }
     .card.forgotten      { background: #fff4f4; border-color: rgba(220,38,38,.30); }
     .card.pri-media,
+    .card.card-cor-amarelo,
     .card.card-template-waiting { background: #fefde8; border-color: rgba(202,138,4,.50); }
     .card.warn-10        { background: #fefde8; border-color: rgba(202,138,4,.28); }
     .card.triagem_incompleta { border-color: rgba(245,158,11,.40); }
@@ -742,7 +744,7 @@
       border-color: rgba(220, 38, 38, 0.44) !important;
       border-left: 5px solid var(--brand-red) !important;
     }
-    .card.template-failed:not(.pri-alta):not(.card-critica):not(.urgent):not(.forgotten):not(.pri-media):not(.warn-10):not(.card-finalizado):not(.card-template-waiting) {
+    .card.template-failed:not(.pri-alta):not(.card-cor-vermelho):not(.card-cor-amarelo):not(.card-critica):not(.urgent):not(.forgotten):not(.pri-media):not(.warn-10):not(.card-finalizado):not(.card-template-waiting) {
       background: #fff5f5;
     }
 
@@ -879,22 +881,33 @@
     .type-badge.pj { background: #ede9fe; color: #6d28d9; }
 
     /* Nome editável inline */
+    /* V2.1: o nome é o título do card — até 2 linhas antes de cortar */
     .card-name {
       font-weight: 700;
-      font-size: .88rem;
+      font-size: .9rem;
+      line-height: 1.25;
       color: var(--text-primary);
-      flex: 1;
+      flex: 1 1 0;
       min-width: 0;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
       overflow: hidden;
-      text-overflow: ellipsis;
       cursor: text;
       border-radius: 4px;
       padding: 1px 3px;
       transition: background .1s;
     }
+    .card-name.card-name-phone { font-variant-numeric: tabular-nums; }
+    /* Selos (motivo, retorno, triagem) numa linha própria abaixo do nome */
+    .card-badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 1px 0 1px 3px; }
     .card-name:hover  { background: #f0f4ff; }
-    .card-name:focus  { background: #fff; outline: 2px solid var(--brand-navy); white-space: normal; overflow: visible; }
+    .card-name:focus  { background: #fff; outline: 2px solid var(--brand-navy); white-space: normal; overflow: visible; display: block; -webkit-line-clamp: unset; }
+    /* V2.1: copiar fica ao lado da 1ª linha do nome */
+    .card-zone-top-row > .copy-icon-btn { margin-top: -2px; }
 
     .card-time {
       font-size: .62rem;
@@ -957,6 +970,7 @@
     }
     .dt-lista      { background: #dbeafe; color: #1d4ed8; }
     .dt-cotacao_pj { background: #ede9fe; color: #6d28d9; }
+    .dt-fornecedor { background: #ecfeff; color: #0e7490; }
     .dt-xerox      { background: #ffedd5; color: #c2410c; }
     .dt-produto    { background: #dcfce7; color: #15803d; }
     .dt-duvida     { background: #fef9c3; color: #a16207; }
@@ -3988,34 +4002,6 @@
     .priority-badge { cursor: pointer; }
     .priority-badge.pri-manual { outline: 1px dashed currentColor; outline-offset: 1px; }
 
-    #priority-picker {
-      position: fixed;
-      z-index: 600;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      box-shadow: 0 4px 16px rgba(0,0,0,.13);
-      padding: 4px;
-      min-width: 134px;
-    }
-    #priority-picker.hidden { display: none; }
-    .pri-option {
-      display: block;
-      width: 100%;
-      text-align: left;
-      padding: 6px 10px;
-      font-size: .75rem;
-      font-weight: 600;
-      border: none;
-      background: none;
-      border-radius: 6px;
-      cursor: pointer;
-      color: var(--text-primary);
-    }
-    .pri-option:hover { background: var(--bg-sidebar); }
-    .pri-option.pri-reset { color: var(--text-muted); font-weight: 400; font-size: .7rem; }
-    .pri-divider { height: 1px; background: var(--border); margin: 3px 4px; }
-
     /* ══════════════════════════════════════════════════
        RESUMO DA CONVERSA — modal do atendente
     ══════════════════════════════════════════════════ */
@@ -4056,6 +4042,27 @@
     .modal-summary-item .sum-icon { flex-shrink: 0; }
     .modal-summary-item .sum-text { flex: 1; word-break: break-word; }
     .sum-label { font-weight: 700; color: var(--text-secondary); margin-right: 3px; }
+    /* Briefing (V2.1): uma caixa, rótulo + conteúdo, sem destaques de alerta */
+    .briefing-body { gap: 6px; font-size: .74rem; line-height: 1.45; color: var(--text-primary); }
+    .briefing-body .bf-ident { display: flex; flex-direction: column; gap: 0; color: var(--text-secondary); }
+    .briefing-body .bf-ident strong { color: var(--text-primary); font-weight: 700; }
+    .briefing-body .bf-row { display: grid; grid-template-columns: 1fr; gap: 1px; }
+    .briefing-body .bf-k { font-size: .62rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--text-secondary); }
+    .briefing-body .bf-v { overflow-wrap: anywhere; }
+    .briefing-body .bf-list { margin: 0; padding-left: 16px; }
+    .briefing-body .bf-list li { margin: 0; }
+    .briefing-body .bf-empty { color: var(--text-secondary); }
+    /* Janela do briefing (1ª abertura de atendimento encaminhado) */
+    .briefing-popup-overlay { position: fixed; inset: 0; z-index: 1200; background: rgba(15,23,42,.38); display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .briefing-popup { background: #fff; border-radius: 14px; box-shadow: 0 12px 40px rgba(15,23,42,.25); width: min(440px, 100%); max-height: min(78vh, 640px); display: flex; flex-direction: column; overflow: hidden; }
+    .briefing-popup-title { font-size: .8rem; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--brand-navy); padding: 14px 18px 8px; }
+    .briefing-popup-body { display: flex; flex-direction: column; padding: 0 18px 12px; overflow-y: auto; font-size: .8rem; }
+    .briefing-popup-continue { margin: 0 18px 16px; padding: 11px 14px; border: 0; border-radius: 10px; background: var(--brand-navy); color: #fff; font-weight: 700; font-size: .85rem; cursor: pointer; }
+    .briefing-popup-continue:focus-visible { outline: 3px solid rgba(59,130,246,.45); outline-offset: 2px; }
+    @media (max-width: 768px) {
+      .briefing-popup-overlay { align-items: flex-end; padding: 0; }
+      .briefing-popup { width: 100%; border-radius: 16px 16px 0 0; max-height: 82vh; padding-bottom: env(safe-area-inset-bottom, 0px); }
+    }
 
     /* ══════════════════════════════════════════════════
        ZONAS ESTRUTURAIS DO CARD
@@ -4068,9 +4075,8 @@
     }
     .card-zone-top-row {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 5px;
-      padding-right: 50px;
     }
     .card-zone-time-row {
       display: flex;
@@ -4212,29 +4218,6 @@
     }
     .card-open-hint:hover { background: var(--brand-navy-mid); opacity: .94; }
 
-    /* ── Círculo de prioridade — controle clicável no topo direito ── */
-    .card-status-dot {
-      position: absolute;
-      top: 12px;
-      right: 13px;
-      width: 24px;
-      height: 24px;
-      border-radius: 50%;
-      background: #d1d5db;
-      border: 2px solid rgba(0,0,0,.12);
-      box-shadow: 0 1px 4px rgba(0,0,0,.12);
-      cursor: pointer;
-      z-index: 3;
-      transition: box-shadow .15s, transform .12s;
-    }
-    .card-status-dot:hover { box-shadow: 0 2px 10px rgba(0,0,0,.22); transform: scale(1.10); }
-    .card.resolvido .card-status-dot { cursor: default; }
-    .card.pri-alta .card-status-dot           { background: #f87171; border-color: #dc2626; box-shadow: 0 1px 6px rgba(220,38,38,.30); }
-    .card.pri-media .card-status-dot,
-    .card.card-template-waiting .card-status-dot { background: #fbbf24; border-color: #d97706; box-shadow: 0 1px 6px rgba(217,119,6,.28); }
-    .card.card-finalizado .card-status-dot    { background: #4ade80; border-color: #16a34a; box-shadow: 0 1px 6px rgba(22,163,74,.28); }
-    .card.resolvido .card-status-dot          { background: #9ca3af; border-color: #6b7280; box-shadow: none; }
-
     /* ── Gradiente de janela fechada — não bloqueia cliques ── */
     .card-window-closed::after {
       content: "";
@@ -4246,7 +4229,7 @@
       pointer-events: none;
       z-index: 1;
     }
-    .card-window-closed > *:not(.card-status-dot) { position: relative; z-index: 2; }
+    .card-window-closed > * { position: relative; z-index: 2; }
 
     /* ── Linha de categoria: label + select + engrenagem + tempo ── */
     .card-cat-row {
@@ -4372,16 +4355,6 @@
       box-shadow: 0 0 0 2px rgba(26, 42, 94, 0.15);
     }
 
-    /* ── Label "Cliente:" no topo do card ── */
-    .client-label {
-      font-size: .6rem;
-      font-weight: 800;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: .05em;
-      flex-shrink: 0;
-      white-space: nowrap;
-    }
 
     /* ── Resumo operacional — expand do card ── */
     .card-expand-summary {
@@ -4891,7 +4864,7 @@
          O gradiente ::after (z-index:1) + position:relative z-index:2 nos flex-items causam
          bug de ordem de pintura no WebKit, fazendo botão e rodapé aparecerem encobertos. */
       .card-window-closed::after { display:none; }
-      .card-window-closed > *:not(.card-status-dot) { position:static; z-index:auto; }
+      .card-window-closed > * { position:static; z-index:auto; }
 
       /* ── Modal Kanban: ocultar bottom nav enquanto chat estiver aberto ──────────────
          body.modal-open é adicionado por openChat() e removido por closeModal().
@@ -5055,7 +5028,10 @@
          que reabriria espaço; a regra abaixo sempre vence porque display:none
          explícito de classe/id só perde para um display INLINE não-vazio, e
          o "" que o JS grava limpa o inline em vez de reescrevê-lo. */
-      #modal-summary-block { display: none; }
+      /* V2.1: o briefing do atendimento existe no celular — compacto e recolhido
+         no título (a 1ª apresentação é a janela do briefing). */
+      #modal-summary-block > summary { padding: 7px 14px; }
+      #modal-summary-block[open] .briefing-body { max-height: 38vh; overflow-y: auto; }
 
       /* ── Dados do pedido: compacto quando fechado (sem padding extra) ── */
       .dados-pedido summary { padding: 7px 14px; }
@@ -5090,11 +5066,6 @@
       .mob-stage-select { flex:1; font-size:1rem; border:1px solid var(--border); border-radius:7px; padding:6px 8px; background:#fff; color:var(--text-primary); outline:none; font-family:inherit; }
       /* Categoria: chip proporcional, sem esticar */
       .card-cat-row .demand-select { flex:0 1 auto; max-width:160px; }
-      /* Priority dot menor no mobile — hit area maior que o visual via padding/before invisível */
-      .card-status-dot { width:18px; height:18px; top:10px; right:10px; }
-      .card-status-dot::before {
-        content: ""; position: absolute; inset: -11px;
-      }
 
       /* ── Alvos de toque: ~40-44px de área tocável, ícone visual permanece pequeno ── */
       .copy-icon-btn { width:40px; height:40px; }
@@ -5981,6 +5952,7 @@
           <option value="xerox">Xerox/Impressão</option>
           <option value="produto">Produtos</option>
           <option value="duvida">Dúvida</option>
+          <option value="fornecedor">Fornecedor</option>
           <option value="outro">Outro</option>
         </select>
       </div>
@@ -6523,12 +6495,6 @@
   </button>
 </div>
 
-<div id="priority-picker" class="hidden" role="menu">
-  <button class="pri-option" onclick="setPriorityManual('alta')">🟠 Alta</button>
-  <button class="pri-option" onclick="setPriorityManual('media')">🟡 Média</button>
-  <button class="pri-option" onclick="setPriorityManual('baixa')">⚪ Baixa</button>
-  <button class="pri-option" onclick="setPriorityManual('concluindo')">🟢 Concluindo</button>
-</div>
 
 <!-- ══════ CONFIRM MODAL ══════ -->
 <div id="confirm-modal" class="hidden">
@@ -6684,6 +6650,7 @@ const DEFAULT_CATEGORIES = {
   xerox:      "Xerox/Impressão",
   produto:    "Produtos",
   duvida:     "Dúvida",
+  fornecedor: "Fornecedor",
   outro:      "Outro",
 };
 
@@ -6836,7 +6803,6 @@ let _contactsRequestSeq  = 0;    // idem para /api/contacts
 let _activeContactsAbort = null; // AbortController do GET /api/contacts em andamento
 let _pendingMoveSeq    = 0;    // token único por movimentação otimista pendente
 const pendingCardMoves = new Map(); // phone -> { moveId, kind: "status"|"order", ... }
-let _priPickerPhone      = null;
 let _lastClientTypeChange = null; // { phone, oldType, oldPipelineStatus }
 const _expandedCards = new Set(); // phones com card expandido no kanban
 const reopeningCards = new Set(); // phones com card sendo reaberto no kanban
@@ -6973,7 +6939,7 @@ async function copyContactValue(button) {
 
 function demandClass(t) {
   return { lista:"dt-lista", cotacao_pj:"dt-cotacao_pj", xerox:"dt-xerox",
-           produto:"dt-produto", duvida:"dt-duvida" }[t] || "dt-outro";
+           produto:"dt-produto", duvida:"dt-duvida", fornecedor:"dt-fornecedor" }[t] || "dt-outro";
 }
 function demandLabel(t) {
   const cats = getCategories();
@@ -7230,6 +7196,29 @@ function isUrgent(iso) {
   return iso && (Date.now() - new Date(iso)) > 10 * 60 * 1000;
 }
 
+// ── Cor do card (V2.1) ───────────────────────────────────────────
+// Chaves reais das etapas → cor (espelha lib/agent/card-color.js STAGE_COLORS).
+const STAGE_COLORS = {
+  pf: { novo: "branco", em_atendimento: "branco", orcamento_enviado: "amarelo", confirmado: "verde", finalizado: "verde" },
+  pj: { novo: "branco", em_cotacao: "branco", proposta_enviada: "amarelo", confirmado: "verde", entregue: "verde" },
+};
+const CARD_COLOR_CLASS = { vermelho: " card-cor-vermelho", amarelo: " card-cor-amarelo", verde: " card-finalizado" };
+function stageColorOf(clientType, stage) {
+  return (clientType === "pj" ? STAGE_COLORS.pj : STAGE_COLORS.pf)[stage] || null;
+}
+// Movimentação otimista (ainda gravando) mostra já a cor da etapa de destino;
+// fora isso vale a cor que o servidor calculou (igual para toda a equipe).
+function cardColorOf(c) {
+  const pend = pendingCardMoves.get(c.phone);
+  if (pend && pend.kind === "status") return stageColorOf(c.clientType || "pf", pend.targetStatus) || "branco";
+  if (c.cardColor) return c.cardColor;
+  return stageColorOf(c.clientType || "pf", c.pipelineStatus || "novo") || "branco";
+}
+function hasRealClientName(n) {
+  const v = String(n || "").trim();
+  return Boolean(v) && v !== "—" && v.toLowerCase() !== "cliente" && !/^\+?\d[\d\s()-]{6,}$/.test(v);
+}
+
 // ── Sistema de prioridade ────────────────────────────────────────
 const PRIORITY_ORDER = { critica: 0, alta: 1, media: 2, baixa: 3, nenhuma: 4, concluindo: 5 };
 const IRRITATION_SIGNALS = [
@@ -7238,16 +7227,9 @@ const IRRITATION_SIGNALS = [
   "desistir","reclamar","inaceit\u00e1vel","inaceitavel","deploravel",
 ];
 
+// V2.1: priorityManual (cor manual) foi extinta — o valor histórico continua no
+// registro, mas não influencia mais cor nem ordem.
 function computePriority(conv) {
-  if (conv.priorityManual) {
-    const MAP = {
-      alta:       { level: "alta",       label: "Alta",       cls: "pb-alta" },
-      media:      { level: "media",      label: "Média",      cls: "pb-media" },
-      baixa:      { level: "baixa",      label: "Baixa",      cls: "" },
-      concluindo: { level: "concluindo", label: "Concluindo", cls: "pb-concluindo" },
-    };
-    return MAP[conv.priorityManual] ?? { level: "baixa", label: "Baixa", cls: "" };
-  }
   const waitMs      = conv.handoffAt ? Date.now() - new Date(conv.handoffAt) : 0;
   const lastMsgLow  = (conv.lastMessage || "").toLowerCase();
   const isPJ        = conv.clientType === "pj";
@@ -7834,6 +7816,7 @@ function renderDemands(demandsData) {
     xerox: "Xerox",
     produto: "Produto",
     duvida: "Dúvida",
+    fornecedor: "Fornecedor",
     outro: "Outro"
   };
   const demands = Object.keys(labelsMap).map(key => ({
@@ -9055,31 +9038,20 @@ function buildCard(c, col, cols) {
 
   const card = document.createElement("div");
   card.dataset.phone = c.phone;
-  const priority = computePriority(c);
 
-  // Verde: resolvido ou pipeline em estado terminal
-  const isFinalizando    = ["confirmado", "finalizado", "entregue"].includes(c.pipelineStatus);
-  const hasManualPriority = !!c.priorityManual;
-  // Aguardando resposta de template — sinalização visual automática (não é prioridade), vence priorityManual mas perde para verde/falha
-  const isTemplateWaiting = !isResolved && c.conversationWindowStatus === "waiting_template_reply" && c.lastTemplateDeliveryStatus !== "failed";
+  // V2.1 — cor do card: decidida no servidor (cor inicial da IA no encaminhamento;
+  // depois que um humano move o card, a cor da etapa). Não há mais cor manual.
+  const cardColor = cardColorOf(c);
+  // V2.1.1: a espera por resposta de template NÃO interfere na cor (continua
+  // controlada internamente: janela, rótulo do botão, polling e status de entrega).
 
   let cls = "card";
 
   if (isResolved) {
-    // Resolvido sempre verde com opacidade — não pode ser overridado
+    // Resolvido mantém o visual próprio
     cls += " resolvido";
-  } else if (isFinalizando) {
-    // Etapas finais do pipeline sempre verdes — vence prioridade manual e amarelo de template
-    cls += " card-finalizado";
-  } else if (isTemplateWaiting) {
-    // Amarelo automático — independe de priorityManual; some quando a janela reabre ou o template falha
-    cls += " card-template-waiting";
-  } else if (hasManualPriority) {
-    // priorityManual manda — ignora coluna, timing, automático
-    if      (c.priorityManual === "concluindo") cls += " card-finalizado";
-    else if (c.priorityManual === "alta")       cls += " pri-alta";
-    else if (c.priorityManual === "media")      cls += " pri-media";
-    // "baixa" → sem classe = card branco
+  } else if (CARD_COLOR_CLASS[cardColor]) {
+    cls += CARD_COLOR_CLASS[cardColor];
   }
   // warn-10/urgent/forgotten removidos — sem coloração automática por tempo de espera
 
@@ -9091,6 +9063,7 @@ function buildCard(c, col, cols) {
   if (reopeningCards.has(c.phone)) cls += " card-reopening";
   if (_summaryExpanded.has(c.phone)) cls += " card-summary-expanded";
   card.className = cls;
+  card.dataset.cor = isResolved ? "resolvido" : cardColor;
 
   const unreadCount = !isResolved ? processCardNewMsg(c.phone, c) : 0;
 
@@ -9100,14 +9073,9 @@ function buildCard(c, col, cols) {
   ).join("");
 
   const cardTitle  = c.cardTitle || "";
-  const isManual   = !!c.priorityManual;
-  const priBadge   = `<span
-    class="priority-dot ${isManual ? (priority.cls || 'pb-baixa') : 'pb-baixa'}${isManual ? ' pri-manual' : ''}"
-    role="button" tabindex="0"
-    data-phone="${esc(c.phone)}"
-    onclick="event.stopPropagation();openPriorityPicker(event,'${esc(c.phone)}')"
-    title="${!isManual ? 'Sem classificação — clique para classificar' : 'Clique para alterar prioridade'}"
-  >${!isManual ? 'Classificar ▾' : priority.label + ' ▾'}</span>`;
+  // V2.1: nome é o título do card; sem nome real, o telefone ocupa o lugar.
+  const _hasName   = hasRealClientName(c.clientName);
+  const _shownName = _hasName ? c.clientName : formatPhoneDisplay(c.phone);
 
   // Chip de atendente ativo — exibe somente se for outro atendente e o registro for fresco
   const _cardAtt = c.activeAttendant || null;
@@ -9120,37 +9088,32 @@ function buildCard(c, col, cols) {
   const errText = getTemplateErrorText(c.lastTemplateError);
   const errTooltip = errText ? `Motivo: ${errText}` : "Mensagem não entregue. A Meta recusou o envio.";
   const _psInd = isResolved ? psCardIndicatorHTML(c) : "";
+  // Selos numa linha própria, abaixo do nome (o nome usa a largura toda).
+  const _badges = [
+    isInTriage ? `<span class="badge-em-triagem" title="O assistente está conversando com o cliente">Em triagem</span>` : "",
+    isIncomplete && !isInTriage ? `<span class="badge-triagem">Triagem ⚠️</span>` : "",
+    ...(c.tags || []).filter(t => t !== "Urgente").map(t => `<span class="badge-tag${t === "Retorno" ? " tag-retorno" : ""}">${esc(t)}</span>`),
+    isTemplateFailed ? `<span class="badge-template-failed" title="${esc(errTooltip)}">Mensagem não entregue ⚠️</span>` : "",
+  ].join("");
 
   card.innerHTML = `
-    <span class="card-status-dot"
-      role="button"
-      tabindex="0"
-      data-phone="${esc(c.phone)}"
-      onclick="event.stopPropagation();openPriorityPicker(event,'${esc(c.phone)}')"
-      title="${!isManual ? 'Definir prioridade' : 'Prioridade: ' + priority.label + ' — clique para alterar'}"
-      aria-label="Prioridade: ${!isManual ? 'sem classificação' : priority.label}"
-    ></span>
-
     <div class="card-zone-top">
       <div class="card-zone-top-row">
-        <span class="client-label">Cliente:</span>
-        <span class="card-name" contenteditable="false" data-phone="${esc(c.phone)}"
+        <span class="card-name${_hasName ? "" : " card-name-phone"}" contenteditable="false" data-phone="${esc(c.phone)}"
+          data-fallback="${_hasName ? "" : esc(_shownName)}"
           onmousedown="this.contentEditable='false'"
           onclick="event.stopPropagation()"
           ondblclick="event.stopPropagation(); this.contentEditable='true'; this.focus(); document.execCommand('selectAll', false, null);"
           onblur="saveCardField(this,'clientName'); this.contentEditable='false'"
           onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur()}"
-          title="${esc(c.clientName)} — duplo clique para editar">${esc(c.clientName)}</span>
-        ${copyButtonHTML(c.clientName, "Nome")}
-        ${isInTriage ? `<span class="badge-em-triagem" title="O assistente está conversando com o cliente">Em triagem</span>` : ""}
-        ${isIncomplete && !isInTriage ? `<span class="badge-triagem">Triagem ⚠️</span>` : ""}
-        ${(c.tags || []).map(t => `<span class="badge-tag${t === "Urgente" ? " tag-urgente" : t === "Retorno" ? " tag-retorno" : ""}">${esc(t)}</span>`).join("")}
-        ${isTemplateFailed ? `<span class="badge-template-failed" title="${esc(errTooltip)}">Mensagem não entregue ⚠️</span>` : ""}
+          title="${esc(_shownName)} — duplo clique para editar">${esc(_shownName)}</span>
+        ${_hasName ? copyButtonHTML(c.clientName, "Nome") : copyButtonHTML(c.phone, "Telefone")}
       </div>
-      <div class="card-phone-line">
+      ${_badges ? `<div class="card-badges">${_badges}</div>` : ""}
+      ${_hasName ? `<div class="card-phone-line">
         <span>${esc(formatPhoneDisplay(c.phone))}</span>
         ${copyButtonHTML(c.phone, "Telefone")}
-      </div>
+      </div>` : ""}
       ${attendantChip}
     </div>
 
@@ -9174,7 +9137,6 @@ function buildCard(c, col, cols) {
           `<option value="${k}"${k===c.demandType?" selected":""}>${v}</option>`
         ).join("")}
       </select>
-      <button class="btn-cat-mgr" onclick="event.stopPropagation();openCatManager()" title="Gerenciar categorias" aria-label="Gerenciar categorias">⚙️</button>
       <button class="card-summary-toggle" onclick="event.stopPropagation();toggleCardSummary(event,'${esc(c.phone)}')" title="${_summaryExpanded.has(c.phone)?'Retrair resumo':'Expandir resumo'}" aria-label="${_summaryExpanded.has(c.phone)?'Retrair resumo':'Expandir resumo'}">${_summaryExpanded.has(c.phone)?'▲':'▼'}</button>
     </div>
 
@@ -9305,6 +9267,8 @@ async function saveCardField(el, field) {
   const phone = el.dataset.phone;
   const value = el.textContent.trim();
   if (!phone || !value) return;
+  // V2.1: sem nome real o card mostra o telefone — não gravá-lo como nome.
+  if (field === "clientName" && el.dataset.fallback && value === el.dataset.fallback) return;
 
   const conv    = allConvs.find(c => c.phone === phone);
   const prevVal = conv ? conv[field] : null;
@@ -9697,6 +9661,7 @@ async function refreshModal() {
     if (openModalPhone in _lastMsgCountByPhone && _lastMsgCountByPhone[openModalPhone] === newCount) {
       updateWindowUI("modal", data);
       renderActiveAttendantNotice("modal", data);
+      renderBriefing(data); // briefing pode mudar sem mensagem nova (turno silencioso da IA)
       // Atualiza status de entrega nas bolhas existentes sem re-renderizar
       updateInPlaceDeliveryStatuses(document.getElementById("modal-messages"), data.history);
       adjustModalPolling(data);
@@ -9741,214 +9706,93 @@ function adjustModalPolling(data) {
   }
 }
 
-// ── Gera resumo para o atendente (dados já carregados, sem chamada extra à IA) ──
-// ── Gera resumo para o atendente (dados já carregados, sem chamada extra à IA) ──
-function buildSummaryHTML(data) {
-  const waitStr   = data.handoffAt ? relTime(data.handoffAt) : "—";
-  const statusStr = pipelineLabel(data.pipelineStatus, data.clientType);
+// ── Briefing do atendimento (V2.1) ──────────────────────────────────────────
+// Uma caixa compacta, montada no servidor (lib/agent/briefing.js): sem alertas
+// (urgência, frustração, falha de encaminhamento), sem classificações de
+// sentimento e sem horário de atualização. Seção vazia não aparece. Atualiza
+// sozinho a cada leitura da conversa (o servidor reflete o último turno da IA).
+function briefingList(items) {
+  return `<ul class="bf-list">${items.map(i => `<li>${esc(i)}</li>`).join("")}</ul>`;
+}
+function briefingRowsHTML(b) {
+  const rows = [];
+  const head = [b.identificacao ? `<strong>${esc(b.identificacao)}</strong>` : "", b.perfil ? `<span>${esc(b.perfil)}</span>` : ""].filter(Boolean).join("");
+  if (head) rows.push(`<div class="bf-ident">${head}</div>`);
+  const row = (label, html) => rows.push(`<div class="bf-row"><span class="bf-k">${label}</span><div class="bf-v">${html}</div></div>`);
+  if (b.pedidoAtual) row("Pedido", esc(b.pedidoAtual));
+  if (b.produtos?.length) row("Itens", briefingList(b.produtos));
+  if (b.cancelados?.length) row("Cancelado pelo cliente", briefingList(b.cancelados));
+  if (b.informacoes?.length) row("Já informado", briefingList(b.informacoes));
+  if (b.pendencias?.length) row("Pendências", briefingList(b.pendencias));
+  if (b.contextoAnterior) row("Último atendimento", esc(b.contextoAnterior));
+  if (!b.pedidoAtual && !b.produtos?.length) rows.push(`<div class="bf-empty">Pedido ainda não identificado nas mensagens.</div>`);
+  return rows.join("");
+}
+function buildBriefingHTML(b) {
+  return `<summary>Briefing do atendimento</summary><div class="modal-summary-body briefing-body">${briefingRowsHTML(b)}</div>`;
+}
+const briefingHasContent = (b) => !!b && !!(b.pedidoAtual || b.produtos?.length || b.informacoes?.length || b.pendencias?.length);
 
-  // Detecta contexto do histórico
-  const _modalUserMsgs = (data.history || [])
-    .filter(m => m.role === "user" && typeof m.content === "string")
-    .map(m => m.content.trim()).join(" ");
-  
-  const _isNoCad  = data.clientType === "pj" &&
-    /ainda\s+não|ainda\s+nao|não\s+(?:tenho|temos)\s+cadastro|nao\s+(?:tenho|temos)\s+cadastro|só\s+orçamento|so\s+orcamento|sem\s+cadastro/i.test(_modalUserMsgs);
-  const _isUrgent = /urgent|urgência|urgencia|o\s+quanto\s+antes|para\s+hoje|preciso.*hoje/i.test(_modalUserMsgs);
-  const _hasPrazo = /quando.*entrega|prazo.*entrega|quando.*consegue|quando.*fica.*pronto/i.test(_modalUserMsgs);
-
-  // Linha de resumo sem ícone — texto limpo
-  const smRow = (text, style) => {
-    const s = style ? ` style="${style}"` : "";
-    return `<div class="modal-summary-item"><span class="sum-text"${s}>${text}</span></div>`;
-  };
-  const smLabelRow = (label, text) =>
-    `<div class="modal-summary-item"><span class="sum-text"><span class="sum-label">${label}</span>${text}</span></div>`;
-
-  const contextRows = [
-    _isNoCad  ? smRow("Empresa não cadastrada", "color:var(--text-secondary)") : "",
-    _isUrgent ? smRow("Pedido urgente", "color:#b45309;font-weight:700") : "",
-    _hasPrazo ? smRow("Cliente perguntou sobre prazo/entrega") : "",
-  ].filter(Boolean).join("");
-
-  // Triagem incompleta — sem emoji
-  const triagemCtx = data.status === "triagem_incompleta"
-    ? (data.conversationWindowStatus === "open"
-        ? smRow("Janela aberta — pode responder agora", "color:#15803d;font-weight:700")
-        : data.conversationWindowStatus === "closed"
-          ? smRow("Janela fechada — enviar template para retomar", "color:#b45309;font-weight:700")
-          : "")
-    : "";
-
-  // --- Heurística local de Resumo Interpretado ---
-  const userMessages = (data.history || [])
-    .filter(m => m.role === "user")
-    .map(m => {
-      if (m.mediaType === "audio") {
-        return m.transcription ? m.transcription.trim() : "";
-      }
-      return typeof m.content === "string" ? m.content.trim() : "";
-    })
-    .filter(Boolean);
-
-  const allUserText = userMessages.join(" ");
-  const allUserTextLower = allUserText.toLowerCase();
-
-  // 1. Extração de Nome
-  let detectedName = null;
-  const nameMatch = allUserText.match(/(?:aqui\s+é\s+a|aqui\s+é\s+o|sou\s+a|sou\s+o|meu\s+nome\s+é)\s+([A-Z\u00C0-\u00DCa-z\u00E0-\u00FC]+)/i);
-  if (nameMatch) {
-    detectedName = nameMatch[1].trim();
+// Janela compacta do briefing na PRIMEIRA abertura de um atendimento encaminhado
+// pela IA/sistema — uma vez por encaminhamento (novo ciclo = novo encaminhamento =
+// nova janela). Não reaparece no polling, em atualizações nem ao reabrir. Sem
+// briefing, não aparece e nada é bloqueado.
+const _briefingPopupKey = (data) => "sartec_briefing_popup:" + data.phone + ":" + (data.cycleId || "") + ":" + (data.handoffId || "");
+function maybeShowBriefingPopup(data) {
+  if (!data || !data.handoffId || data.status !== "aguardando_humano" || !briefingHasContent(data.briefing)) return;
+  const key = _briefingPopupKey(data);
+  try { if (localStorage.getItem(key)) return; localStorage.setItem(key, "1"); } catch { return; }
+  closeBriefingPopup();
+  const wrap = document.createElement("div");
+  wrap.id = "briefing-popup";
+  wrap.className = "briefing-popup-overlay";
+  wrap.innerHTML = `<div class="briefing-popup" role="dialog" aria-modal="true" aria-labelledby="briefing-popup-title">
+      <div class="briefing-popup-title" id="briefing-popup-title">Briefing do atendimento</div>
+      <div class="briefing-popup-body briefing-body">${briefingRowsHTML(data.briefing)}</div>
+      <button type="button" class="briefing-popup-continue" onclick="closeBriefingPopup()">Continuar atendimento</button>
+    </div>`;
+  wrap.addEventListener("click", (e) => { if (e.target === wrap) closeBriefingPopup(); });
+  document.body.appendChild(wrap);
+  document.addEventListener("keydown", _briefingPopupEsc);
+  setTimeout(() => wrap.querySelector(".briefing-popup-continue")?.focus(), 0);
+}
+function _briefingPopupEsc(e) { if (e.key === "Escape") closeBriefingPopup(); }
+function closeBriefingPopup() {
+  document.getElementById("briefing-popup")?.remove();
+  document.removeEventListener("keydown", _briefingPopupEsc);
+}
+function renderBriefing(data) {
+  let block = document.getElementById("modal-summary-block");
+  if (!block) {
+    block = document.createElement("details");
+    block.id        = "modal-summary-block";
+    block.className = "modal-summary briefing";
+    const dadosSection = document.getElementById("modal-dados-section");
+    dadosSection.insertAdjacentElement("beforebegin", block);
+    // Escolha do atendente (abrir/fechar) vale até trocar de conversa.
+    block.addEventListener("toggle", () => { block.dataset.userOpen = block.open ? "1" : "0"; });
   }
-  const clientNameDisp = (data.clientName && data.clientName !== "—" && !data.clientName.startsWith("+")) 
-    ? data.clientName 
-    : (detectedName || "Não identificado");
-
-  // 2. Extração de Empresa
-  let detectedCompany = null;
-  const companyMatch = allUserText.match(/(?:da\s+empresa|do\s+grupo|pela\s+empresa|empresa|grupo)\s+([A-Z\u00C0-\u00DCa-z0-9\u00E0-\u00FC\-\.\&]+(?:\s+[A-Z\u00C0-\u00DCa-z0-9\u00E0-\u00FC\-\.\&]+){0,2})/i);
-  if (companyMatch) {
-    const val = companyMatch[1].trim();
-    if (!/^(de|da|do|para|com|em|que|um|uma)$/i.test(val)) {
-      detectedCompany = val;
-    }
+  const show = !!data.briefing && (data.status === "aguardando_humano" || data.status === "triagem_incompleta");
+  if (!show) { block.style.display = "none"; block.dataset.sig = ""; block.dataset.phone = ""; return; }
+  block.style.display = "";
+  const convKey = data.phone + ":" + (data.cycleId || "");
+  if (block.dataset.phone !== convKey) {
+    // Nova conversa aberta: no desktop a caixa fica sempre aberta (coluna lateral);
+    // no celular fica recolhida, disponível pelo título. A apresentação inicial é a
+    // janela do briefing (maybeShowBriefingPopup), uma vez por encaminhamento.
+    block.dataset.phone = convKey;
+    delete block.dataset.userOpen;
+    block.open = window.innerWidth >= 900;
+    maybeShowBriefingPopup(data);
+  } else if (block.dataset.userOpen) {
+    block.open = block.dataset.userOpen === "1";
   }
-
-  // 3. Extração de Setor
-  let detectedSector = null;
-  const sectorMatch = allUserText.match(/(?:setor|depto|departamento|área|area)\s+([A-Z\u00C0-\u00DCa-z0-9\u00E0-\u00FC]+(?:\s+[A-Z\u00C0-\u00DCa-z0-9\u00E0-\u00FC]+){0,1})/i);
-  if (sectorMatch) {
-    detectedSector = sectorMatch[1].trim();
-  } else {
-    const keywords = ["fiscal", "financeiro", "compras", "controladoria", "faturamento", "recepção", "recepcao", "ti", "diretoria", "setor pessoal", "recursos humanos", "rh"];
-    for (const kw of keywords) {
-      if (allUserTextLower.includes(kw)) {
-        detectedSector = kw.charAt(0).toUpperCase() + kw.slice(1);
-        break;
-      }
-    }
-  }
-
-  // 4. Extração de Nota Fiscal
-  let detectedNF = null;
-  const nfMatch = allUserText.match(/(?:nota\s+fiscal|nf-e|nfe|nf|nota)\s*(?:nº|n[ºo\.]|num|numero|no)?\s*(\d{3,10})/i);
-  if (nfMatch) detectedNF = nfMatch[1];
-
-  // 5. Extração de E-mail
-  let detectedEmail = null;
-  const emailMatch = allUserText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-  if (emailMatch) detectedEmail = emailMatch[0];
-
-  // 6. Extração de Prazo/Data
-  let detectedPrazo = null;
-  const dateMatch = allUserText.match(/\b(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b/);
-  if (dateMatch) {
-    detectedPrazo = dateMatch[1];
-  } else if (allUserTextLower.includes("urgente") || allUserTextLower.includes("urgência") || allUserTextLower.includes("urgencia")) {
-    detectedPrazo = "Urgente";
-  } else if (allUserTextLower.includes("amanhã") || allUserTextLower.includes("amanha")) {
-    detectedPrazo = "Amanhã";
-  } else if (allUserTextLower.includes("hoje")) {
-    detectedPrazo = "Hoje";
-  } else if (allUserTextLower.includes("quanto antes") || allUserTextLower.includes("o mais rápido") || allUserTextLower.includes("o mais rapido")) {
-    detectedPrazo = "O quanto antes";
-  }
-
-  // 7. Determina Assunto/Intenção
-  let assunto = "";
-  if (detectedNF) {
-    assunto = `correção de Nota Fiscal (${detectedNF})`;
-  } else if (allUserTextLower.includes("orçamento") || allUserTextLower.includes("cotacao") || allUserTextLower.includes("cotação")) {
-    assunto = "solicitação de orçamento";
-  } else if (allUserTextLower.includes("lista escolar") || allUserTextLower.includes("material escolar")) {
-    assunto = "envio de lista escolar";
-  } else if (allUserTextLower.includes("comprar") || allUserTextLower.includes("pedido")) {
-    assunto = "pedido de produtos";
-  } else if (allUserTextLower.includes("xerox") || allUserTextLower.includes("impressão") || allUserTextLower.includes("copia")) {
-    assunto = "serviço de cópias/xerox";
-  } else if (allUserTextLower.includes("dúvida") || allUserTextLower.includes("horário") || allUserTextLower.includes("pagamento")) {
-    assunto = "dúvida operacional";
-  } else {
-    assunto = "atendimento";
-  }
-
-  // Mídias
-  const hasImage = (data.history || []).some(m => m.mediaType === "image");
-  const hasPDF   = (data.history || []).some(m => m.mediaType === "document");
-  const hasAudio = (data.history || []).some(m => m.mediaType === "audio");
-  
-  let midiaInfo = "";
-  if (hasImage && hasPDF)      midiaInfo = " (enviou imagem e PDF)";
-  else if (hasImage)           midiaInfo = " (enviou imagem)";
-  else if (hasPDF)             midiaInfo = " (enviou PDF)";
-  else if (hasAudio)           midiaInfo = " (enviou áudio)";
-
-  // Constrói a frase de resumo interpretado
-  const clienteIdent = clientNameDisp !== "Não identificado" ? clientNameDisp : "Cliente";
-  const empresaIdent = detectedCompany ? ` da ${detectedCompany}` : "";
-  const setorIdent   = detectedSector ? ` (${detectedSector})` : "";
-  
-  let summarySentence = `${clienteIdent}${empresaIdent}${setorIdent} solicita ${assunto}${midiaInfo}.`;
-  
-  if (detectedEmail) {
-    summarySentence += ` E-mail informado: ${detectedEmail}.`;
-  }
-  if (detectedPrazo) {
-    summarySentence += ` Prazo/vencimento citado: ${detectedPrazo}.`;
-  }
-  if (data.escola) {
-    const seriePart = data.serie ? `, série ${data.serie}` : "";
-    summarySentence += ` Escola: ${data.escola}${seriePart}.`;
-  }
-
-  // Fallbacks
-  const baseResumo = resumoOperacional(data) || "";
-  if (summarySentence.length < 35 && baseResumo.length > 5) {
-    summarySentence = baseResumo;
-  }
-  if (summarySentence.length < 15) {
-    summarySentence = "Resumo ainda não identificado. Leia as últimas mensagens do cliente.";
-  }
-
-  // Renderização da Situação Atual destacada
-  const resumoHTML = `
-    <div class="modal-summary-item modal-summary-highlight" style="margin-bottom:8px;padding:8px 10px;display:flex;flex-direction:column;gap:3px;">
-      <span class="sum-text" style="font-size:.65rem;font-weight:800;letter-spacing:.05em;color:var(--brand-navy);text-transform:uppercase;display:block;margin-bottom:1px;">Situação Atual</span>
-      <span class="sum-text" style="font-size:.8rem;font-weight:500;line-height:1.45;color:var(--text-primary);display:block;font-style:normal;">${esc(summarySentence)}</span>
-    </div>
-  `;
-
-  // Construção dos Metadados
-  const metadataRows = [];
-  if (detectedCompany) {
-    metadataRows.push(smLabelRow("Empresa:", esc(detectedCompany)));
-  }
-  if (detectedSector) {
-    metadataRows.push(smLabelRow("Setor:", esc(detectedSector)));
-  }
-  if (detectedNF) {
-    metadataRows.push(smLabelRow("Nota Fiscal:", esc(detectedNF)));
-  }
-  if (detectedEmail) {
-    metadataRows.push(smLabelRow("E-mail:", esc(detectedEmail)));
-  }
-  if (detectedPrazo) {
-    metadataRows.push(smLabelRow("Prazo:", esc(detectedPrazo)));
-  }
-  metadataRows.push(smLabelRow("Tipo de cliente:", data.clientType === "pj" ? "Pessoa Jurídica (PJ)" : "Pessoa Física (PF)"));
-  metadataRows.push(smLabelRow("Categoria:", esc(demandLabel(data.demandType))));
-
-  const rows = [
-    resumoHTML,
-    contextRows ? `<div style="margin-bottom:8px;display:flex;flex-direction:column;gap:4px;">${contextRows}</div>` : "",
-    triagemCtx  ? `<div style="margin-bottom:8px;display:flex;flex-direction:column;gap:4px;">${triagemCtx}</div>` : "",
-    `<div style="margin-top:6px;border-top:1px solid rgba(0,0,0,.06);padding-top:6px;display:flex;flex-direction:column;gap:4px;">`,
-    ...metadataRows,
-    smLabelRow("Aguardando:", `${waitStr} · ${statusStr}`),
-    `</div>`
-  ].filter(Boolean).join("");
-
-  return `<summary>Resumo para o atendente</summary><div class="modal-summary-body">${rows}</div>`;
+  const sig = JSON.stringify(data.briefing);
+  if (block.dataset.sig === sig) return; // nada mudou: não redesenha (preserva rolagem)
+  block.dataset.sig = sig;
+  const wasOpen = block.open;
+  block.innerHTML = buildBriefingHTML(data.briefing);
+  block.open = wasOpen;
 }
 
 function renderModal(data) {
@@ -9980,22 +9824,8 @@ function renderModal(data) {
     ).forEach(el => { el.disabled = true; });
   }
 
-  // ── Resumo colapsável para o atendente ──
-  let summaryBlock = document.getElementById("modal-summary-block");
-  if (!summaryBlock) {
-    summaryBlock = document.createElement("details");
-    summaryBlock.id        = "modal-summary-block";
-    summaryBlock.className = "modal-summary";
-    const dadosSection = document.getElementById("modal-dados-section");
-    dadosSection.insertAdjacentElement("beforebegin", summaryBlock);
-  }
-  if (data.status === "aguardando_humano" || data.status === "triagem_incompleta") {
-    summaryBlock.style.display = "";
-    summaryBlock.open = window.innerWidth >= 900;
-    summaryBlock.innerHTML = buildSummaryHTML(data);
-  } else {
-    summaryBlock.style.display = "none";
-  }
+  // ── Briefing do atendimento (V2.1) ──
+  renderBriefing(data);
 
   const container  = document.getElementById("modal-messages");
   const atBottom   = isNearBottom(container);
@@ -10055,6 +9885,7 @@ function renderModal(data) {
 }
 
 function closeModal() {
+  closeBriefingPopup();
   _aaRegistered = false;
   clearInterval(_aaIntervalId);
   _aaIntervalId = null;
@@ -13597,57 +13428,6 @@ async function sendQuickReply(phone) {
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
-// ║  PICKER DE PRIORIDADE MANUAL                                 ║
-// ╚══════════════════════════════════════════════════════════════╝
-function openPriorityPicker(event, phone) {
-  _priPickerPhone = phone;
-  const picker = document.getElementById("priority-picker");
-  picker.classList.remove("hidden");
-  const rect    = event.currentTarget.getBoundingClientRect();
-  const pickerW = picker.offsetWidth || 140;
-  let   left    = rect.left;
-  if (left + pickerW > window.innerWidth - 8) left = window.innerWidth - pickerW - 8;
-  const maxTop  = window.innerHeight - (picker.offsetHeight || 130) - 8;
-  picker.style.left = left + "px";
-  picker.style.top  = Math.min(rect.bottom + 4, maxTop) + "px";
-  setTimeout(() => document.addEventListener("click", _onClickOutsidePriPicker, { once: true }), 0);
-}
-
-function _onClickOutsidePriPicker(e) {
-  const picker = document.getElementById("priority-picker");
-  if (picker && !picker.contains(e.target)) {
-    closePriorityPicker();
-  } else {
-    setTimeout(() => document.addEventListener("click", _onClickOutsidePriPicker, { once: true }), 0);
-  }
-}
-
-function closePriorityPicker() {
-  document.getElementById("priority-picker").classList.add("hidden");
-  _priPickerPhone = null;
-}
-
-async function setPriorityManual(level) {
-  const phone = _priPickerPhone;
-  closePriorityPicker();
-  if (!phone) return;
-
-  // Atualização visual otimista — imediata, antes do fetch
-  const conv = allConvs.find(c => c.phone === phone);
-  if (conv) { conv.priorityManual = level; renderPipeline(allConvs); }
-
-  // Persiste no servidor
-  try {
-    await fetch("/api/update-card", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone, priorityManual: level }),
-    });
-    showToast(level ? "Prioridade atualizada" : "Prioridade removida");
-  } catch { showToast(getHumanErrorMsg("update_priority"), "t-err"); }
-}
-
-// ╔══════════════════════════════════════════════════════════════╗
 // ║  JANELA DE 24H — UI                                          ║
 // ╚══════════════════════════════════════════════════════════════╝
 
@@ -15445,7 +15225,6 @@ const OB_STEPS_KANBAN = [
   { sel: "#tab-convs",         title: "Conversas e Contatos",            text: "A aba Conversas funciona como um histórico geral, parecido com o WhatsApp Web. Ali você busca atendimentos, abre conversas, acompanha a janela do WhatsApp e acessa Contatos para consultar ou editar dados dos clientes." },
   { sel: ".pipeline-wrap",     title: "Kanban de atendimento",           text: "Cada coluna representa uma etapa do atendimento. Arraste os cards entre as colunas para manter a fila atualizada e mostrar em que ponto cada pedido está." },
   { sel: ".card",              title: "Card do cliente",                 text: "Cada card representa um atendimento. Ele reúne o cliente, o resumo do pedido, a categoria, a janela do WhatsApp e os principais botões de ação." },
-  { sel: ".card-status-dot",   title: "Prioridade do atendimento",       text: "Use o círculo colorido para marcar a prioridade manualmente: Alta, Média, Baixa ou Concluindo. Isso ajuda a equipe a organizar o que precisa de mais atenção." },
   { sel: ".card-name",         title: "Nome do cliente",                 text: "O nome identifica quem está sendo atendido. Quando necessário, ele pode ser ajustado para manter o card claro para toda a equipe." },
   { sel: ".card-title",        title: "Resumo do atendimento",           text: "O resumo mostra rapidamente o que o cliente precisa. Use essa área para entender o pedido sem abrir a conversa inteira." },
   { sel: ".demand-select",     title: "Categoria do pedido",             text: "A categoria ajuda a identificar o tipo de solicitação, como produtos, dúvida, lista escolar ou cotação PJ. Ela também pode ser ajustada quando o atendimento mudar de contexto." },

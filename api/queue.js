@@ -13,6 +13,8 @@
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
+import { resolveCardColor } from "../lib/agent/card-color.js";
+import { cycleItems, formatItem } from "../lib/agent/briefing.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 
 let redisClient = null;
@@ -36,7 +38,6 @@ const _QUEUE_USELESS = /^(olá?|ola|oi+|hey|hi|bom\s+dia|boa\s+tarde|boa\s+noite
 const _QUEUE_PROD    = /quadro\s+branco|caneta(?:\s+(?:para|p)\s+quadro)?|agenda|caderno|mochila|estojo|lápis|lapis|borracha|apontador|papel\s+sulfite|sulfite|impressão|impressao|xerox|pilot|bic|resma|bloco/i;
 const _QUEUE_QTY     = /\d+\s*(?:unidades?|un\.?|pcs?|peças?|pecas?)/i;
 const _QUEUE_MEAS    = /\d+\s*[x×]\s*\d+|\d+\s*m\s*[x×]\s*\d+/i;
-const _QUEUE_URGENT  = /urgent|urgência|urgencia|o\s+quanto\s+antes|para\s+hoje|preciso.*hoje|rápido|rapido/i;
 const _QUEUE_NOCAD   = /ainda\s+não|ainda\s+nao|não\s+(?:tenho|temos)\s+cadastro|nao\s+(?:tenho|temos)\s+cadastro|só\s+orçamento|so\s+orcamento|sem\s+cadastro/i;
 
 // ── Resumo combinando contexto escolar + itens transcritos (session.schoolList) ──
@@ -79,7 +80,6 @@ function buildOperationalSummary(session) {
   if (!userMsgs.length) return null;
 
   const allText  = userMsgs.join(" ");
-  const isUrgent = _QUEUE_URGENT.test(allText);
   const notCad   = isPJ && _QUEUE_NOCAD.test(allText);
 
   // Prefere mensagem com produto ou quantidade; senão usa a mais longa
@@ -96,15 +96,21 @@ function buildOperationalSummary(session) {
   const measMatch = allText.match(_QUEUE_MEAS);
   if (measMatch && !summary.includes(measMatch[0])) summary += " " + measMatch[0];
 
-  const urgPfx = isUrgent ? "urgente: " : "";
+  // V2.1: sem prefixo "urgente" — nada de destaque automático por urgência.
   const cadCtx = notCad   ? " · empresa não cadastrada" : "";
-  const prefix  = isPJ ? `Cotação PJ ${urgPfx}` : "";
+  const prefix  = isPJ ? "Cotação PJ " : "";
 
   return `${prefix}${summary}${cadCtx}`.trim().substring(0, 120) || null;
 }
 
 // ── Detalhes complementares (contexto + itens de pedido) ────────────────────
 function buildOperationalDetails(session) {
+  // V2.1.1: com briefing da IA no ciclo, o card usa os itens organizados por ela
+  // (sem deduzir itens, prazo ou setor por palavras soltas).
+  const structured = cycleItems(session);
+  if (structured.length) {
+    return { context: [], items: structured.filter((i) => i.situacao !== "cancelado").map((i) => formatItem(i)) };
+  }
   // Lista escolar: aluno/observações + itens completos da lista (sem limitar a
   // 4 — o painel decide como truncar visualmente no card fechado). Escola/série
   // já têm linha dedicada no card expandido (c.escola/c.serie), não repete aqui.
@@ -133,7 +139,7 @@ function buildOperationalDetails(session) {
   const context = [];
 
   if (isPJ && _QUEUE_NOCAD.test(allText))   context.push("Empresa não cadastrada");
-  if (_QUEUE_URGENT.test(allText))           context.push("Pedido urgente");
+  // V2.1: sem alerta automático de urgência no card ("Pedido urgente" saiu).
   if (/quando.*entrega|prazo.*entrega|quando.*consegue|quando.*fica.*pronto|prazo\s+de\s+entrega/i.test(allText)) {
     context.push("Cliente quer prazo de entrega");
   }
@@ -191,12 +197,13 @@ async function readSweepHealth(redis, now) {
   }
 }
 
-// Selos exibidos no card: motivo do encaminhamento, urgência e retorno de cliente.
+// Selos exibidos no card: motivo do encaminhamento e retorno de cliente.
 function buildTags(session) {
   const tags = [];
-  const reasonLabel = HANDOFF_REASON_LABELS[session.handoffReason] || "";
+  // V2.1: sem destaque automático por urgência — o motivo "urgencia" e a
+  // prioridade alta continuam gravados (dados/ordenação), mas não viram selo.
+  const reasonLabel = session.handoffReason === "urgencia" ? "" : (HANDOFF_REASON_LABELS[session.handoffReason] || "");
   if (reasonLabel) tags.push(reasonLabel);
-  if (session.handoffPriority === "alta" && session.handoffReason !== "urgencia") tags.push("Urgente");
   if (session.returning) tags.push("Retorno");
   return tags;
 }
@@ -313,7 +320,9 @@ async function handler(req, res) {
         // lastUserMessageAt (já exposto via computeWindowInfo) serve de fallback.
         lastUserMsgId:       lastUserMsg?.metaMessageId || null,
         messageCount:   (session.history || []).length,
-        priorityManual: session.priorityManual  || null,
+        // V2.1: cor do card decidida no servidor (IA no encaminhamento → etapa
+        // após movimentação humana). Igual para todos os atendentes e no reload.
+        cardColor:      resolveCardColor({ ...session, status: finalStatus, pipelineStatus, clientType }),
         dataLimite:     session.dataLimite      || null,
         formaEntrega:   session.formaEntrega    || null,
         endereco:       session.endereco        || null,

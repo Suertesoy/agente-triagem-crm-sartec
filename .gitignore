@@ -26,3 +26,6 @@ _test_js.mjs
 fix_card.js
 .env.reset.tmp
 .env*.local
+
+# resultados locais do laboratório do agente V2
+tools/agent-v2-lab/out/

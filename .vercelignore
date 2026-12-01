@@ -16,3 +16,5 @@ Thumbs.db
 # testes e documentação interna não fazem parte das funções (scripts/, api/, lib/ e supabase/ continuam no pacote)
 tests/
 docs/
+# ferramentas locais (laboratório do agente V2) não fazem parte do deploy
+tools/

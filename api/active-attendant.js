@@ -8,6 +8,8 @@
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { persistSession, persistSetting } from "../lib/crm-shadow-write/persist-session.js";
+import { markAssumed, markReleased } from "../lib/agent/v2/attendance.js";
+import { ensureCycle } from "../lib/agent/events.js";
 
 let redisClient = null;
 
@@ -95,6 +97,9 @@ async function handlePost(req, res) {
 
       session.activeAttendant   = null;
       session.activeAttendantAt = null;
+      // V2.1.1: "Liberar atendimento" devolve a conversa ao agente neste ciclo.
+      ensureCycle(session);
+      markReleased(session);
 
       await persistSession(redis, phone, session, { ttl: SESSION_TTL });
       console.log(`[active-attendant] 🧹 Atendimento liberado para +${phone}`);
@@ -166,6 +171,9 @@ async function handlePost(req, res) {
       color:    attendant.color    || "#3b82f6",
     };
     session.activeAttendantAt = new Date().toISOString();
+    // V2.1.1: "Assumir atendimento" marca a posse do ciclo — não expira por tempo.
+    ensureCycle(session);
+    markAssumed(session, attendant);
 
     await persistSession(redis, phone, session, { ttl: SESSION_TTL });
 
