@@ -8,6 +8,7 @@
 
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
+import { panelOf } from "../lib/panel.js";
 
 let redisClient = null;
 
@@ -295,7 +296,7 @@ async function handler(req, res) {
       // Variáveis base
       const status     = session.status || "ativo";
       const isResolved = status === "resolvido";
-      const clientType = session.clientType || (session.demandType === "cotacao_pj" ? "pj" : "pf");
+      const clientType = panelOf(session); // funil por etapas do painel operacional
       const clientName = session.clientName || "—";
       const phone      = allKeys[i].includes(":archive:")
         ? allKeys[i].split(":")[2] : allKeys[i].replace("sartec:", "");

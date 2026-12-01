@@ -406,3 +406,89 @@ describe("solicitações do site", () => {
     assert.equal(s.handoffDone, true);
   });
 });
+
+// ── Perfil comercial (clientType) × painel operacional (panelType) ────────────
+import { invoke, newAuthHeaders, callQueue, getContact, callResolve } from "./helpers/harness.js";
+import { panelOf } from "../lib/panel.js";
+const { default: updateCardHandler } = await import(new URL("../api/update-card.js", import.meta.url).href);
+const { default: updateStatusHandler } = await import(new URL("../api/update-status.js", import.meta.url).href);
+const putCard = async (body) => invoke(updateCardHandler, { method: "PUT", headers: await newAuthHeaders(), body });
+const putStatus = async (body) => invoke(updateStatusHandler, { method: "PUT", headers: await newAuthHeaders(), body });
+const queueCard = async (phone) => {
+  const q = await callQueue();
+  const list = q?.conversations || [];
+  return list.find((c) => c.phone === phone);
+};
+
+describe("perfil comercial × painel operacional", () => {
+  test("panelOf: painel explícito; senão o clientType antigo; senão o fallback de cotacao_pj", () => {
+    assert.equal(panelOf({ clientType: "pf", panelType: "pj" }), "pj");
+    assert.equal(panelOf({ clientType: "pj" }), "pj", "conversa antiga sem panelType");
+    assert.equal(panelOf({ demandType: "cotacao_pj" }), "pj");
+    assert.equal(panelOf({}), "pf");
+  });
+
+  test("toggle PF→PJ: muda só o painel; perfil da sessão e do cadastro continuam PF; volta para PF", async () => {
+    const phone = "+5512960000001";
+    await sendInteractiveButton(phone, { id: "client_type_pf", msgId: "tp1" });
+    assert.equal((await getContact(phone))?.clientType ?? "pf", "pf");
+    const r = await putCard({ phone, clientType: "pj", pipelineStatus: "novo" }); // mesmo payload do toggle atual
+    assert.equal(r._status, 200);
+    let s = await getSession(phone);
+    assert.deepEqual([s.clientType, s.panelType, panelOf(s)], ["pf", "pj", "pj"]);
+    assert.notEqual((await getContact(phone))?.clientType, "pj", "cadastro comercial intacto");
+    assert.deepEqual([r._body.clientType, r._body.profileType], ["pj", "pf"]);
+    await putCard({ phone, clientType: "pf", pipelineStatus: "novo" });
+    s = await getSession(phone);
+    assert.deepEqual([s.clientType, panelOf(s)], ["pf", "pf"]);
+  });
+
+  test("arrastar entre abas (update-status) também grava só o painel", async () => {
+    const phone = "+5512960000002";
+    await forceSetSession(phone, (x) => Object.assign(x, { clientType: "pf", handoffDone: true, status: "aguardando_humano", pipelineStatus: "novo", history: [] }));
+    const r = await putStatus({ phone, pipelineStatus: "em_cotacao", clientType: "pj" });
+    assert.equal(r._status, 200);
+    const s = await getSession(phone);
+    assert.deepEqual([s.clientType, s.panelType, s.pipelineStatus], ["pf", "pj", "em_cotacao"]);
+  });
+
+  test("Kanban distribui pelo painel; conversa antiga sem panelType continua no mesmo painel", async () => {
+    await forceSetSession("+5512960000003", (x) => Object.assign(x, { clientType: "pf", panelType: "pj", handoffDone: true, status: "aguardando_humano", history: [{ role: "user", content: "lista", createdAt: ago(1) }] }));
+    await forceSetSession("+5512960000004", (x) => Object.assign(x, { clientType: "pj", handoffDone: true, status: "aguardando_humano", history: [{ role: "user", content: "cotação", createdAt: ago(1) }] }));
+    const a = await queueCard("+5512960000003");
+    const b = await queueCard("+5512960000004");
+    assert.deepEqual([a.clientType, a.profileType], ["pj", "pf"]);
+    assert.deepEqual([b.clientType, b.profileType], ["pj", "pj"]);
+  });
+
+  test("Almoço PJ segue só o painel: PF no painel PJ recebe; PJ no painel PF não recebe", async () => {
+    await setLunch(true);
+    const pfInPj = "+5512960000005", pjInPf = "+5512960000006";
+    await seedPjPanel(pfInPj, { human: true, extra: { clientType: "pf", panelType: "pj" } });
+    await seedPjPanel(pjInPf, { human: true, extra: { clientType: "pj", panelType: "pf" } });
+    assert.deepEqual(sentBodies((await sendText(pfInPj, "oi", { msgId: "lp1" })).calls), [EXPECTED_LUNCH_REPLY]);
+    assert.deepEqual(sentBodies((await sendText(pjInPf, "oi", { msgId: "lp2" })).calls), []);
+    assert.equal((await getSession(pfInPj)).clientType, "pf", "aviso não altera o perfil");
+  });
+
+  test("lista escolar do site: painel PJ, perfil não inferido; o agente vê o perfil comercial real", async () => {
+    const phone = "+5512960000007";
+    await sendText(phone, SCHOOL_LIST_MSG, { msgId: "sl1" });
+    const s = await getSession(phone);
+    assert.deepEqual([s.panelType, s.clientType, panelOf(s)], ["pj", undefined, "pj"]);
+    assert.notEqual((await getContact(phone))?.clientType, "pj");
+  });
+
+  test("atendimento futuro: novo ciclo volta ao painel do perfil comercial", async () => {
+    const phone = "+5512960000008";
+    await forceSetSession(phone, (x) => Object.assign(x, {
+      clientType: "pf", panelType: "pj", status: "resolvido", resolvedAt: ago(60 * 30), handoffDone: true,
+      pipelineStatus: "resolvido", history: [{ role: "user", content: "lista", createdAt: ago(60 * 31) }],
+    }));
+    script(turn({ resposta: "Oi! Como posso ajudar?" }));
+    await sendText(phone, "bom dia, preciso de um orçamento novo", { msgId: "fc1" });
+    const s = await getSession(phone);
+    assert.equal(s.panelType, undefined);
+    assert.deepEqual([s.clientType, panelOf(s)], ["pf", "pf"]);
+  });
+});

@@ -8,6 +8,7 @@ import { getMediaUrl } from "./_lib/media-storage.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 import { buildBriefingView } from "../lib/agent/briefing.js";
+import { panelOf } from "../lib/panel.js";
 
 let redisClient = null;
 
@@ -233,7 +234,8 @@ async function handler(req, res) {
       redisKey:       redisKey,
       isArchive:      !!(key && key.includes(":archive:")),
       clientName:     session.clientName     || "—",
-      clientType:     session.clientType     || (session.demandType === "cotacao_pj" ? "pj" : "pf"),
+      clientType:     panelOf(session), // painel operacional
+      profileType:    session.clientType || null, // perfil comercial
       demandType:     session.demandType     || "outro",
       pipelineStatus: session.pipelineStatus || "novo",
       handoffAt:      session.handoffAt      || null,

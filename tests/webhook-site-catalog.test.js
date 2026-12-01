@@ -188,7 +188,9 @@ describe("catálogo do site — sem regressão na lista escolar", () => {
     const s = await getSession(phone);
 
     assert.equal(anthropicSpy.callCount, 0);
-    assert.equal(s.clientType, "pj");
+    // V2.1.2: vai para o painel PJ (panelType) sem marcar o perfil comercial como PJ.
+    assert.equal(s.panelType, "pj");
+    assert.equal(s.clientType, undefined);
     assert.equal(s.demandType, "lista");
     assert.notEqual(sentText(calls), EXPECTED_CATALOG_REPLY, "não deve usar a confirmação do catálogo");
     assert.match(sentText(calls) || "", /lista escolar/i);

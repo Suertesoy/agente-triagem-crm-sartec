@@ -16,6 +16,7 @@ import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
 import { resolveCardColor } from "../lib/agent/card-color.js";
 import { cycleItems, formatItem } from "../lib/agent/briefing.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
+import { panelOf } from "../lib/panel.js";
 
 let redisClient = null;
 
@@ -288,9 +289,8 @@ async function handler(req, res) {
       if (!lastMessage && lastUserMsg?.mediaType === "image")    lastMessage = "Imagem";
       if (!lastMessage && lastUserMsg?.mediaType === "document") lastMessage = "Documento";
 
-      const clientType =
-        session.clientType ||
-        (session.demandType === "cotacao_pj" ? "pj" : "pf");
+      // Kanban distribui pelo PAINEL operacional (toggle); o perfil comercial vai em profileType.
+      const clientType = panelOf(session);
 
       // Mapear "cadastro" (coluna removida) para "novo" sem alterar Redis
       let pipelineStatus = session.pipelineStatus || "novo";
@@ -301,6 +301,8 @@ async function handler(req, res) {
         clientName:          session.clientName     || "—",
         demandType:          session.demandType      || "outro",
         clientType,
+        panelType:   clientType,
+        profileType: session.clientType || null,
         pipelineStatus,
         status:              finalStatus,
         handoffAt:      session.handoffAt       || null,

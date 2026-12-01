@@ -32,6 +32,7 @@ import {
 import { withAuth } from "../lib/auth/guard.js";
 import { ACTORS, flushEvents, recordEvent } from "../lib/agent/events.js";
 import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
+import { panelOf } from "../lib/panel.js";
 
 let redisClient = null;
 
@@ -657,8 +658,7 @@ async function saveToHistory(phone, message, actor = null) {
         if (!session.handoffAt) session.handoffAt = now;
         if (session.status !== "resolvido") session.status = "aguardando_humano";
         if (!session.pipelineStatus) {
-          const isPJ = session.clientType === "pj" || session.demandType === "cotacao_pj";
-          session.pipelineStatus = isPJ ? "novo" : "em_atendimento";
+          session.pipelineStatus = panelOf(session) === "pj" ? "novo" : "em_atendimento";
         }
         // Enviar mensagem = assumir atendimento; atualiza atendente ativo no Redis.
         if (message.attendantId) {

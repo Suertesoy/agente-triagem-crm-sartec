@@ -6,6 +6,7 @@
 
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
+import { panelOf } from "../lib/panel.js";
 
 let redisClient = null;
 
@@ -114,7 +115,8 @@ async function handler(req, res) {
         redisKey,    // chave Redis real (necessário para abrir archives corretamente)
         isArchive,   // true quando é uma conversa arquivada (leitura apenas)
         clientName,
-        clientType: session.clientType || (session.demandType === "cotacao_pj" ? "pj" : "pf"),
+        clientType: panelOf(session), // painel operacional (filtro PF/PJ da lista)
+        profileType: session.clientType || null,
         demandType:     session.demandType     || "outro",
         status:         session.status         || "ativo",
         pipelineStatus: session.pipelineStatus || "novo",

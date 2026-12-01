@@ -16,6 +16,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { uploadMedia, getMediaUrl, downloadMedia as downloadStoredMedia } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { scheduleBurst, clearBurst, extendBurstForIncomingMedia } from "../lib/agent-burst.js";
+import { panelOf } from "../lib/panel.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
 import {
   getResolvedReturnMode, resetToNewCycle, reopenForHuman, markTriageVisible,
@@ -1575,12 +1576,12 @@ const PJ_LUNCH_NOTICE =
 
 /**
  * Período de almoço ainda sem aviso para esta conversa, ou null.
- * O critério é o PAINEL atual (session.clientType, o mesmo campo que o toggle
- * PF/PJ grava), em qualquer etapa e com ou sem posse humana. O período é o
+ * O critério é exclusivamente o PAINEL operacional atual (panelOf: toggle do
+ * card), nunca o perfil comercial, em qualquer etapa e com ou sem posse humana. O período é o
  * updatedAt da ativação: um novo almoço permite um novo aviso.
  */
 async function pjLunchNoticePeriod(session) {
-  if (session.clientType !== "pj" || session.status === "resolvido") return null;
+  if (panelOf(session) !== "pj" || session.status === "resolvido") return null;
   const lunch = await getPjLunchMode();
   if (!lunch.enabled) return null;
   const period = lunch.updatedAt || "ativo";
@@ -1607,7 +1608,7 @@ async function sendPjLunchNoticeIfDue(phone, session) {
 
 /** Painel PJ em almoço e o aviso já saiu neste período (a conversa fica em silêncio). */
 async function pjLunchAlreadyNotified(session) {
-  if (session.clientType !== "pj" || !session.pjLunchAutoReplySentFor) return false;
+  if (panelOf(session) !== "pj" || !session.pjLunchAutoReplySentFor) return false;
   try {
     const lunch = await getPjLunchMode();
     return Boolean(lunch.enabled) && session.pjLunchAutoReplySentFor === (lunch.updatedAt || "ativo");
@@ -1861,7 +1862,7 @@ function isSiteSchoolListMessage(text) {
 
 /**
  * Processa listas escolares recebidas via site sem passar pelo fluxo de triagem.
- * - clientType  → "pj" (roteamento interno; nunca exposto ao cliente)
+ * - panelType   → "pj" (painel operacional da Ana; o perfil comercial não muda)
  * - demandType  → "lista"
  * - status      → "aguardando_humano"
  * Preserva a mensagem completa no histórico e envia resposta única ao cliente.
@@ -1878,8 +1879,9 @@ async function handleSiteSchoolList(from, text, name, msgMeta) {
     if (name) session.clientName = name;
     session.clientPhone = from;
 
-    // Roteamento interno: PJ operacional / lista escolar
-    session.clientType  = "pj";
+    // Roteamento interno: painel PJ (orçamento de listas). O perfil comercial não é
+    // inferido do painel: quem pede lista escolar costuma ser pessoa física.
+    session.panelType   = "pj";
     session.demandType  = "lista";
     applyHandoffState(session, { reason: "orcamento_lista", trigger: "site_form", fromStatus: session.status || null }, now, { silentAfter: true });
 
@@ -1987,6 +1989,7 @@ async function handleSiteCatalogQuote(from, text, name, msgMeta, catalogType) {
     // Marcador do site é a fonte de verdade para ESTA solicitação — não deixa
     // o clientType histórico (contato conhecido) sobrescrever o pedido atual.
     session.clientType     = catalogType === "PJ" ? "pj" : "pf";
+    delete session.panelType; // pedido novo vai para o painel do perfil declarado no site
     session.demandType     = catalogType === "PJ" ? "cotacao_pj" : "produto";
     session.pipelineStatus = "novo";
     session.resolvedAt     = null;
@@ -2362,7 +2365,7 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   // ── Almoço PJ — aviso operacional (sem IA), antes de qualquer resposta automática ──
   // Conversa no painel PJ: avisa uma vez por período; depois do aviso, a conversa já
   // encaminhada fica em silêncio até o fim do almoço (sem resposta concorrente).
-  if (session.clientType === "pj") {
+  if (panelOf(session) === "pj") {
     let _lunchDue = null;
     try { _lunchDue = await pjLunchNoticePeriod(session); } catch { /* segue o fluxo normal */ }
     if (_lunchDue || (session.handoffDone && await pjLunchAlreadyNotified(session))) {
