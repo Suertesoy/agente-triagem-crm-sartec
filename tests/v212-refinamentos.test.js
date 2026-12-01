@@ -327,8 +327,10 @@ describe("agrupamento (burst)", () => {
 
   test("falha ao recuperar a mídia do turno: mediaReadable=false (encaminha, não responde como completo)", async () => {
     const session = { history: [{ role: "user", content: "", mediaType: "document", mediaStorageKey: "chave-invalida", createdAt: new Date().toISOString() }] };
-    assert.deepEqual(await loadPendingTurnMediaV2(session), { mediaPayload: null, mediaReadable: false });
-    assert.deepEqual(await loadPendingTurnMediaV2({ history: [{ role: "user", content: "oi" }] }), { mediaPayload: null, mediaReadable: null });
+    const r = await loadPendingTurnMediaV2(session);
+    assert.deepEqual([r.mediaPayload, r.mediaReadable, r.mediaRefs.length], [null, false, 1]);
+    const none = await loadPendingTurnMediaV2({ history: [{ role: "user", content: "oi" }] });
+    assert.deepEqual([none.mediaPayload, none.mediaReadable], [null, null]);
   });
 
   test("mensagem nova durante a geração: a resposta velha é descartada e o turno seguinte responde a tudo, uma vez", async () => {
@@ -490,5 +492,53 @@ describe("perfil comercial × painel operacional", () => {
     const s = await getSession(phone);
     assert.equal(s.panelType, undefined);
     assert.deepEqual([s.clientType, panelOf(s)], ["pf", "pf"]);
+  });
+});
+
+// ── Vários arquivos no mesmo turno ────────────────────────────────────────────
+import { buildBriefingView } from "../lib/agent/briefing.js";
+describe("vários arquivos no mesmo turno", () => {
+  test("3 imagens + texto: uma chamada, as 3 anexadas na ordem; o contexto diz quantas chegaram", async () => {
+    const phone = "+5512970000001";
+    const seen = script(turn({ intencao: "orcamento_lista", acao: "encaminhar_humano", motivo: "orcamento_lista", resposta: "Recebi as listas, vou passar para a equipe montar o orçamento." }));
+    await sendText(phone, "são as listas dos meus dois filhos", { msgId: "mi0" });
+    for (const id of ["mi1", "mi2", "mi3"]) await sendImg(phone, id);
+    await sleep(70);
+    await callBurstSweep();
+    assert.equal(seen.length, 1);
+    assert.deepEqual(mediaBlocks(seen[0]), ["image", "image", "image"]);
+    assert.match(lastUserBlock(seen[0]), /Arquivos deste turno: 3, todos anexados abaixo na ordem/);
+    const s = await getSession(phone);
+    assert.equal(s.history.filter((m) => m.mediaType === "image").length, 3, "os 3 anexos preservados no histórico");
+    assert.match(buildBriefingView(s).informacoes[0], /^Arquivos recebidos: 3 imagens — conferir no histórico\.$/);
+  });
+
+  test("2 PDFs: os dois vão na mesma chamada", async () => {
+    const phone = "+5512970000002";
+    const seen = script(turn({ resposta: "Recebi os dois arquivos." }));
+    await sendText(phone, "lista do 1º e do 3º ano", { msgId: "mp0" });
+    await sendPdf(phone, "mp1");
+    await sendPdf(phone, "mp2");
+    await sleep(70);
+    await callBurstSweep();
+    assert.equal(seen.length, 1);
+    assert.deepEqual(mediaBlocks(seen[0]), ["document", "document"]);
+  });
+
+  test("arquivos demais: nada anexado, encaminha à equipe, nenhum arquivo perdido; o briefing aponta que não foram lidos", async () => {
+    const phone = "+5512970000003";
+    const seen = script(turn({ intencao: "orcamento_lista", acao: "encaminhar_humano", motivo: "orcamento_lista", resposta: "Recebi seus arquivos, vou passar para a equipe conferir." }));
+    await sendText(phone, "segue a lista em várias fotos", { msgId: "mx0" });
+    for (let i = 1; i <= 6; i++) await sendImg(phone, `mx${i}`);
+    await sleep(70);
+    const sw = await callBurstSweep();
+    assert.equal(sentBodies(sw.calls).length, 1);
+    assert.equal(seen.length, 1, "uma chamada só, sem uma por arquivo");
+    assert.deepEqual(mediaBlocks(seen[0]), []);
+    assert.match(lastUserBlock(seen[0]), /Arquivos deste turno: 6 — NÃO puderam ser lidos/);
+    const s = await getSession(phone);
+    assert.equal(s.handoffDone, true);
+    assert.equal(s.history.filter((m) => m.mediaType === "image").length, 6);
+    assert.match(buildBriefingView(s).informacoes[0], /6 imagens — conferir no histórico; 6 não foram lidos pelo assistente/);
   });
 });

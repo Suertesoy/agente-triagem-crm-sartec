@@ -1145,26 +1145,43 @@ async function holdBurstForIncomingMedia(phone) {
   }
 }
 
+// V2.1.2: limites do turno agrupado com vários arquivos (uma única chamada ao Haiku).
+// Acima disso, nada é anexado e a conversa vai para a equipe com o conjunto completo.
+const TURN_MEDIA_MAX_FILES = 5;
+const TURN_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+
 /**
- * Turno agrupado (sweep): a foto/PDF mais recente do turno pendente, para a IA
- * ler o arquivo junto com o texto (antes ela só via "[arquivo enviado]").
- * Falha ao recuperar → mediaReadable=false: a política encaminha à equipe
- * ("midia_nao_interpretada") em vez de responder como se o pedido estivesse completo.
+ * Turno agrupado (sweep): TODAS as fotos/PDFs do turno pendente, na ordem, para a
+ * IA ler junto com o texto numa única chamada. Arquivos demais, grandes demais ou
+ * que não puderam ser recuperados → nenhum anexo e mediaReadable=false: a política
+ * encaminha à equipe ("midia_nao_interpretada") e o contexto diz quantos chegaram.
+ * Os arquivos continuam no histórico (R2) para o atendente em qualquer caso.
  */
 async function loadPendingTurnMediaV2(session) {
-  const m = pendingClientMessages(session).filter((x) => x.mediaType === "image" || x.mediaType === "document").at(-1);
-  if (!m) return { mediaPayload: null, mediaReadable: null };
-  const mimeType = m.mediaMimeType || (m.mediaType === "document" ? "application/pdf" : "image/jpeg");
+  const files = pendingClientMessages(session).filter((x) => x.mediaType === "image" || x.mediaType === "document");
+  const mediaRefs = files.map((m) => ({ createdAt: m.createdAt, metaMessageId: m.metaMessageId || null }));
+  if (!files.length) return { mediaPayload: null, mediaReadable: null, mediaRefs };
+  if (files.length > TURN_MEDIA_MAX_FILES) {
+    console.log(`[BurstSweep] 📎 ${files.length} arquivos no turno (limite ${TURN_MEDIA_MAX_FILES}) — encaminha sem anexar`);
+    return { mediaPayload: null, mediaReadable: false, mediaRefs };
+  }
+  const out = [];
+  let bytes = 0;
   try {
-    if (m.mediaData) return { mediaPayload: { mimeType, base64: m.mediaData }, mediaReadable: true };
-    if (m.mediaStorageKey) {
-      const buf = await downloadStoredMedia(m.mediaStorageKey);
-      return { mediaPayload: { mimeType, base64: Buffer.from(buf).toString("base64") }, mediaReadable: true };
+    for (const m of files) {
+      const mimeType = m.mediaMimeType || (m.mediaType === "document" ? "application/pdf" : "image/jpeg");
+      let base64 = m.mediaData || null;
+      if (!base64 && m.mediaStorageKey) base64 = Buffer.from(await downloadStoredMedia(m.mediaStorageKey)).toString("base64");
+      if (!base64) throw new Error("arquivo sem conteúdo armazenado");
+      bytes += Math.floor(base64.length * 3 / 4);
+      if (bytes > TURN_MEDIA_MAX_BYTES) throw new Error(`arquivos acima de ${TURN_MEDIA_MAX_BYTES} bytes`);
+      out.push({ mimeType, base64 });
     }
   } catch (e) {
-    console.error(`[BurstSweep] ⚠️ mídia do turno indisponível: ${e.message}`);
+    console.error(`[BurstSweep] ⚠️ mídia do turno não anexada: ${e.message}`);
+    return { mediaPayload: null, mediaReadable: false, mediaRefs };
   }
-  return { mediaPayload: null, mediaReadable: false };
+  return { mediaPayload: out.length === 1 ? out[0] : out, mediaReadable: true, mediaRefs };
 }
 
 /**
@@ -2724,6 +2741,7 @@ const AGENT_V2_TRACE_TTL = 7 * 24 * 60 * 60;
 const AGENT_V2_TRACE_MAX = 30;
 
 function v2MediaFor(mediaPayload) {
+  if (Array.isArray(mediaPayload)) return mediaPayload.map(v2MediaFor).filter(Boolean);
   if (!mediaPayload?.base64) return null;
   return { kind: mediaPayload.mimeType === "application/pdf" ? "document" : "image", mimeType: mediaPayload.mimeType, base64: mediaPayload.base64 };
 }
@@ -2812,7 +2830,7 @@ async function refreshBriefingSilentV2(phone, session, { now = new Date(), clien
 }
 
 /** Passo 1 (pode rodar fora do lock): contexto + modelo. events = ações do sistema já executadas neste turno. */
-async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, now = new Date(), client = anthropic } = {}) {
+async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, mediaRefs = null, now = new Date(), client = anthropic } = {}) {
   const attendance = deriveAttendanceState(session, now);
   let contact = null;
   try { const raw = await getRedis().get(`sartec:contact:${phone}`); contact = raw ? JSON.parse(raw) : null; } catch { /* sem contato */ }
@@ -2821,7 +2839,7 @@ async function planConversationalTurnV2(phone, session, { events = [], mediaPayl
   const model = getV2Model();
   const effort = getV2Effort();
   const base = {
-    attendance, model, effort, events, mediaReadable, mediaPayload, startedFingerprint: ownershipFingerprint(session),
+    attendance, model, effort, events, mediaReadable, mediaPayload, mediaRefs, startedFingerprint: ownershipFingerprint(session),
     // Diagnóstico/simulador: o estado exato que o modelo viu (permite repetir o turno com outro modelo).
     sessionSnapshot: traceContextEnabled() ? structuredClone(session) : undefined,
   };
@@ -2917,8 +2935,18 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   } else {
     delete session.outOfScopeOnly;
   }
+  // Arquivos do turno que a IA não conseguiu ler ficam marcados (o briefing aponta).
+  if (mediaReadable === false && Array.isArray(plan.mediaRefs)) {
+    for (const ref of plan.mediaRefs) {
+      const m = session.history.find((h) => h.role === "user" && h.createdAt === ref.createdAt &&
+        (h.metaMessageId || null) === ref.metaMessageId);
+      if (m) m.agentMediaUnread = true;
+    }
+  }
   // Lista escolar: mesma extração estruturada interna do fluxo anterior (não altera a resposta).
-  await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: plan.mediaPayload || null }, { persist: false });
+  // Com vários arquivos, não há extração extra por arquivo: a equipe cota a partir do histórico.
+  const _schoolMedia = Array.isArray(plan.mediaPayload) ? null : (plan.mediaPayload || null);
+  await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: _schoolMedia }, { persist: false });
 
   // Resposta: o mesmo núcleo do simulador e da comparação (engine.finalizeReply).
   const fin = await finalizeReply({

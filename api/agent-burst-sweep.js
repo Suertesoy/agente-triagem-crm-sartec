@@ -191,9 +191,9 @@ async function closeBurst(redis, phone, now) {
  * mensagem nova ou se um atendente assumiu durante a chamada.
  */
 async function closeBurstV2(redis, phone, plan) {
-  // A foto/PDF do turno vai junto com o texto (fora do lock, como a chamada ao modelo).
-  const { mediaPayload, mediaReadable } = await loadPendingTurnMediaV2(plan.session);
-  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable });
+  // Todas as fotos/PDFs do turno vão juntas com o texto (fora do lock, como a chamada ao modelo).
+  const { mediaPayload, mediaReadable, mediaRefs } = await loadPendingTurnMediaV2(plan.session);
+  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs });
   if (v2.error) {
     const attempts = await recordBurstAttempt(redis, phone);
     console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${v2.error.message}`);
