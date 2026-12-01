@@ -6,6 +6,7 @@
 //   { action: "dismiss",    phone, resolutionId, reason, attendantName }
 //   { action: "reconcile",  phone, resolutionId, outcome: "sent", evidence, attendantName }
 //   { action: "preference", phone, change, source?, note?, confirmed: true, attendantName }
+//   { action: "diagnose",   templateId? }  → TEMPORÁRIO: GETs somente leitura na Graph API (132001)
 //
 // Rota administrativa: withAuth (cookie de sessão + origem) SEMPRE, qualquer
 // que seja o estado das flags. Com a interface desligada (POST_SALE_REVIEW_UI
@@ -36,6 +37,7 @@ import {
   computeContactBlock,
   summarizePreference,
 } from "../lib/post-sale/review-service.js";
+import { diagnoseReviewTemplate } from "../lib/post-sale/meta-diagnose.js";
 
 let redisClient = null;
 let warnedInconsistentFlags = false;
@@ -55,7 +57,7 @@ export const config = {
   api: { bodyParser: { sizeLimit: "16kb" } },
 };
 
-const ACTIONS = new Set(["preview", "send", "dismiss", "reconcile", "preference"]);
+const ACTIONS = new Set(["preview", "send", "dismiss", "reconcile", "preference", "diagnose"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function handler(req, res) {
@@ -74,6 +76,12 @@ async function handler(req, res) {
 
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const action = String(body.action || "");
+  if (action === "diagnose") {
+    const templateId = /^\d{5,25}$/.test(String(body.templateId || "")) ? String(body.templateId) : null;
+    const report = await diagnoseReviewTemplate({ config: reviewConfig, templateId });
+    console.log(`[post-sale] 🔎 diagnose ${JSON.stringify(report)}`);
+    return res.status(200).json({ success: true, report });
+  }
   const phone = String(body.phone || "").replace(/\D/g, "");
   const resolutionId = String(body.resolutionId || "");
 
