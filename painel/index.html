@@ -8556,19 +8556,31 @@ async function confirmPostSaleSend() {
   if (errEl) { errEl.textContent = r.data.error || "Não foi possível enviar."; errEl.hidden = false; }
   if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = "Fechar"; }
   if (sendBtn) {
-    // Nunca há nova tentativa imediata: a classificação do servidor diz se e
-    // quando ela será permitida (mostrada na seção do chat após a atualização).
+    // A classificação do servidor diz se e quando a nova tentativa é permitida.
     if (errEl && r.data.state === "failed") {
       if (r.data.metaCode != null) errEl.textContent += ` (código Meta ${r.data.metaCode})`;
       errEl.textContent += !r.data.retryable
         ? " Não é possível tentar novamente para este atendimento."
         : r.data.retryAt
           ? ` Nova tentativa a partir de ${psFmtDate(r.data.retryAt)}.`
-          : " Depois de corrigida a causa, tente novamente pela seção Pós-venda.";
+          : " Depois de corrigida a causa, tente novamente.";
     }
-    sendBtn.disabled = true;
+    const btnState = psSendButtonAfterFailure(r.data, Date.now());
+    sendBtn.disabled = btnState.disabled;
+    sendBtn.textContent = btnState.text;
   }
   psRefreshAfter(prefix);
+}
+
+// Estado do botão do modal depois de uma falha no envio: o "Enviando…" sempre
+// termina. Só reabilita quando a Meta RECUSOU (state "failed", nada aceito) e o
+// servidor libera nova tentativa agora; indeterminado e bloqueios seguem travados.
+// O servidor continua barrando duplicidade (reserva + already_requested).
+function psSendButtonAfterFailure(data, nowMs) {
+  const d = data || {};
+  const retryNow = d.state === "failed" && d.retryable === true &&
+    (!d.retryAt || new Date(d.retryAt).getTime() <= nowMs);
+  return retryNow ? { disabled: false, text: "Tentar novamente" } : { disabled: true, text: "Enviar template" };
 }
 
 function openPostSaleDismiss(prefix) {
