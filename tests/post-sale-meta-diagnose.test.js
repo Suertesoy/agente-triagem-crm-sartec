@@ -12,12 +12,16 @@ test("132001: subcódigo, error_data.details e fbtrace_id são preservados", () 
       message: "(#132001) Template name does not exist in the translation", fbtrace_id: "AbCdEf123",
       error_data: { messaging_product: "whatsapp", details: "template name (x) does not exist in pt_BR" } } },
   });
+  const masked = classifyMetaSendResult({
+    ok: false, status: 400, body: { error: { code: 131026, error_data: { details: "recipient 5512999994294 unavailable" } } },
+  });
   assert.equal(r.outcome, "failed");
   assert.equal(r.error.category, "template");
   assert.equal(r.error.subcode, 2494073);
   assert.equal(r.error.details, "template name (x) does not exist in pt_BR");
   assert.equal(r.error.fbtraceId, "AbCdEf123");
   assert.equal(r.error.httpStatus, 404);
+  assert.equal(masked.error.details, "recipient [n] unavailable", "telefone mascarado no registro permanente");
 });
 
 test("diagnose: só GETs, associação número×WABA×template e token nunca aparece", async () => {
@@ -55,7 +59,8 @@ test("diagnose: só GETs, associação número×WABA×template e token nunca apa
   assert.equal(report.effective.templateName.json, '"sartec_avaliacao_google_v1"');
   const hidden = await diagnoseReviewTemplate({ env: {}, config: { templateName: "x​", languageCode: "pt_BR" } });
   assert.match(hidden.effective.templateName.codepoints, / 200b$/, "caractere invisível exposto");
-  assert.equal(report.phoneNumber.display_phone_number, "4294");
+  assert.deepEqual(report.phoneNumber, { idSuffix: "4294", displaySuffix: "4294", verifiedName: "Sartec" });
+  assert.ok(!text.includes("99999"), "número completo não aparece");
   assert.equal(report.templateById.error.code, 100);
   const [a, b] = report.wabas;
   assert.equal(a.containsPhoneNumberId, true);
@@ -64,4 +69,15 @@ test("diagnose: só GETs, associação número×WABA×template e token nunca apa
   assert.equal(b.containsPhoneNumberId, false);
   assert.equal(b.reviewTemplate[0].id, "1446775017125412");
   assert.equal(b.reviewTemplate[0].components[0].buttons[0].urlDynamic, false);
+});
+
+test("rota: diagnose exige reautenticação antes de consultar e não aceita escopo do corpo", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../api/post-sale.js", import.meta.url), "utf8");
+  const block = src.slice(src.indexOf('if (action === "diagnose")'), src.indexOf("const phone = "));
+  assert.ok(block.indexOf("verifyPassword(") > 0 && block.indexOf("verifyPassword(") < block.indexOf("diagnoseReviewTemplate("));
+  assert.match(block, /checkLoginAllowed\(/);
+  assert.match(block, /templateId: SARTEC_REVIEW_TEMPLATE_ID/);
+  assert.doesNotMatch(block, /body\.templateId|body\.(path|fields|url|waba)/);
+  assert.match(src, /export default withAuth\(handler\)/);
 });

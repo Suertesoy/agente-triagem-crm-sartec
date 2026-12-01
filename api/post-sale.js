@@ -6,7 +6,7 @@
 //   { action: "dismiss",    phone, resolutionId, reason, attendantName }
 //   { action: "reconcile",  phone, resolutionId, outcome: "sent", evidence, attendantName }
 //   { action: "preference", phone, change, source?, note?, confirmed: true, attendantName }
-//   { action: "diagnose",   templateId? }  → TEMPORÁRIO: GETs somente leitura na Graph API (132001)
+//   { action: "diagnose",   password }  → TEMPORÁRIO: reautenticação + GETs somente leitura e de escopo fixo na Graph API (132001)
 //
 // Rota administrativa: withAuth (cookie de sessão + origem) SEMPRE, qualquer
 // que seja o estado das flags. Com a interface desligada (POST_SALE_REVIEW_UI
@@ -37,7 +37,11 @@ import {
   computeContactBlock,
   summarizePreference,
 } from "../lib/post-sale/review-service.js";
-import { diagnoseReviewTemplate } from "../lib/post-sale/meta-diagnose.js";
+import { diagnoseReviewTemplate, SARTEC_REVIEW_TEMPLATE_ID } from "../lib/post-sale/meta-diagnose.js";
+import { verifyPassword } from "../lib/auth/password.js";
+import { getPasswordHash } from "../lib/auth/config.js";
+import { getAuthRedis } from "../lib/auth/redis.js";
+import { clientIp, checkLoginAllowed, recordLoginFailure, clearLoginFailures } from "../lib/auth/rate-limit.js";
 
 let redisClient = null;
 let warnedInconsistentFlags = false;
@@ -77,10 +81,28 @@ async function handler(req, res) {
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const action = String(body.action || "");
   if (action === "diagnose") {
-    const templateId = /^\d{5,25}$/.test(String(body.templateId || "")) ? String(body.templateId) : null;
-    const report = await diagnoseReviewTemplate({ config: reviewConfig, templateId });
-    console.log(`[post-sale] 🔎 diagnose ${JSON.stringify(report)}`);
-    return res.status(200).json({ success: true, report });
+    // TEMPORÁRIO. Além da sessão (withAuth), exige reautenticação com a senha
+    // do painel, sob o mesmo limite de tentativas do login. Sem parâmetros de
+    // consulta vindos do corpo: o escopo é fixo no servidor (templates da Sartec).
+    try {
+      const authRedis = getAuthRedis();
+      const ip = clientIp(req);
+      const gate = await checkLoginAllowed(authRedis, ip);
+      if (!gate.allowed) return res.status(429).json({ error: "Muitas tentativas.", code: "rate_limited" });
+      const ok = await verifyPassword(String(body.password || ""), getPasswordHash());
+      if (!ok) {
+        await recordLoginFailure(authRedis, ip);
+        console.warn("[post-sale] ⛔ diagnose: reautenticação recusada");
+        return res.status(401).json({ error: "Senha incorreta.", code: "invalid_credentials" });
+      }
+      await clearLoginFailures(authRedis, ip);
+      const report = await diagnoseReviewTemplate({ config: reviewConfig, templateId: SARTEC_REVIEW_TEMPLATE_ID });
+      console.log(`[post-sale] 🔎 diagnose ${JSON.stringify(report)}`);
+      return res.status(200).json({ success: true, report });
+    } catch (err) {
+      console.error("[post-sale] ❌ diagnose", err.message);
+      return res.status(500).json({ error: "Falha no diagnóstico", code: "internal" });
+    }
   }
   const phone = String(body.phone || "").replace(/\D/g, "");
   const resolutionId = String(body.resolutionId || "");
