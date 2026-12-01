@@ -325,9 +325,8 @@ O verificador recusa "pode vir", "te esperamos" e "hoje abrimos…" sem qualific
 
 **Turnos em silêncio:** o briefing é atualizado mesmo quando a IA não responde.
 
-**Atendente conduzindo:** a mesma chamada ao Haiku roda em **modo silencioso**. Só itens, briefing e resumo são gravados, sem ação, cor ou mensagem.
-- Desligável com `AGENT_V2_SILENT_BRIEFING=false`.
-- Custo: uma chamada do Haiku por mensagem do cliente durante a condução humana.
+**Atendente conduzindo:** por padrão, **nenhuma** chamada ao modelo (decisão de 01/12/2026). O modo silencioso existe, mas só liga com `AGENT_V2_SILENT_BRIEFING=true`: aí o Haiku atualiza itens, briefing e resumo, sem ação, cor ou mensagem. Na triagem e enquanto o cliente aguarda a equipe, o briefing continua sendo atualizado a cada turno. As mensagens do período humano ficam no histórico e entram no contexto de retornos futuros (resumo do ciclo + últimas falas).
+- Custo, se ligado: uma chamada do Haiku por mensagem do cliente durante a condução humana.
 
 **Card:** com briefing da IA no ciclo, os detalhes do card usam os itens organizados por ela, e não mais dedução por expressão regular.
 
@@ -342,7 +341,7 @@ A V2 devolvia a conversa à IA 30 minutos depois da última resposta humana (est
 | Estado | Quando | IA em público |
 |---|---|---|
 | `aguardando_atendente` | encaminhado, ninguém assumiu neste ciclo | responde só quando agrega |
-| `atendente_conduzindo` | alguém assumiu neste ciclo (botão "Assumir atendimento" ou mensagem do atendente) ou a posse no painel está fresca, **sem prazo** | silêncio (briefing atualizado em silêncio) |
+| `atendente_conduzindo` | alguém assumiu neste ciclo (botão "Assumir atendimento" ou mensagem do atendente) ou a posse no painel está fresca, **sem prazo** | silêncio (sem chamada ao modelo, por padrão) |
 | `devolvida_ao_agente` | o atendente clicou em **"Liberar atendimento"** depois de assumir | responde como em `aguardando_atendente` |
 | `resolvido` | — | fluxo de retorno |
 

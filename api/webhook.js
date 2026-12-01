@@ -2685,7 +2685,9 @@ async function getStoreHoursExceptions() {
   } catch { return {}; }
 }
 
-const silentBriefingEnabled = () => process.env.AGENT_V2_SILENT_BRIEFING !== "false";
+// Desligado por padrão (decisão de 01/12/2026): sem chamada ao modelo por mensagem
+// enquanto um atendente conduz. Ligar só com AGENT_V2_SILENT_BRIEFING=true.
+const silentBriefingEnabled = () => process.env.AGENT_V2_SILENT_BRIEFING === "true";
 
 /**
  * Atendente conduzindo: a IA NÃO responde, mas o briefing continua sendo

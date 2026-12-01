@@ -144,7 +144,7 @@ describe("V2 pelo webhook — compreensão e ações", () => {
     assert.ok(!(s.events || []).some((e) => e.type === "attention_requested"));
   });
 
-  test("atendente conduzindo (posse fresca no painel): nenhuma resposta; só o briefing silencioso (V2.1.1)", async () => {
+  test("atendente conduzindo: nenhuma resposta e, por padrão, nenhuma chamada ao modelo; briefing silencioso só com a flag", async () => {
     const phone = "+5512981000006";
     await forceSetSession(phone, (s) => Object.assign(s, {
       clientType: "pf", handoffDone: true, status: "aguardando_humano", currentCycleStartedAt: ago(20),
@@ -153,7 +153,13 @@ describe("V2 pelo webhook — compreensão e ações", () => {
     const seen = script(turn({ resposta: "não deveria sair", responder: true, acao: "encaminhar_humano", motivo: "pedido_humano" }));
     const { calls } = await sendText(phone, "oi, alguma novidade?", { msgId: "o1" });
     assert.deepEqual(texts(calls), []);
-    assert.equal(seen.length, 1, "uma chamada em modo silencioso, só para o briefing");
+    assert.equal(seen.length, 0, "padrão: AGENT_V2_SILENT_BRIEFING desligado → nenhuma chamada");
+    process.env.AGENT_V2_SILENT_BRIEFING = "true";
+    try {
+      const r2 = await sendText(phone, "pode ser azul", { msgId: "o2" });
+      assert.deepEqual(texts(r2.calls), []);
+    } finally { delete process.env.AGENT_V2_SILENT_BRIEFING; }
+    assert.equal(seen.length, 1, "com a flag: uma chamada em modo silencioso, só para o briefing");
     assert.match(seen[0].messages[0].content.at(-1).text, /MODO SILENCIOSO/);
     const s = await getSession(phone);
     assert.ok(!s.history.some((m) => m.agentV2), "nenhuma mensagem da IA");

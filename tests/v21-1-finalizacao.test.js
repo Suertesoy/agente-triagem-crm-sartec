@@ -308,9 +308,15 @@ describe("Posse do atendimento humano", () => {
     await forceSetSession(phone, (s) => { s.activeAttendantAt = minAgo(180); s.humanOwnership.assumedAt = minAgo(180); });
     const seen = script(turn({ intencao: "complemento_informacao", responder: true, resposta: "não deveria sair",
       itens: [item("agenda 2027", "3", "capa preta")], briefing: { pedido_atual: "Preço de 3 agendas 2027 capa preta", informacoes_coletadas: [], pendencias: [] } }));
-    const r = await sendText(phone, "são 3 agendas, capa preta", { msgId: "own1" });
+    const r0 = await sendText(phone, "oi?", { msgId: "own0" });
+    assert.deepEqual(texts(r0.calls), []);
+    assert.equal(seen.length, 0, "padrão: sem chamada ao modelo durante a condução humana");
+    process.env.AGENT_V2_SILENT_BRIEFING = "true";
+    let r;
+    try { r = await sendText(phone, "são 3 agendas, capa preta", { msgId: "own1" }); }
+    finally { delete process.env.AGENT_V2_SILENT_BRIEFING; }
     assert.deepEqual(texts(r.calls), [], "silêncio público durante a condução humana");
-    assert.equal(seen.length, 1);
+    assert.equal(seen.length, 1, "com a flag ligada: briefing silencioso");
     let s = await getSession(phone);
     assert.equal(s.briefing.pedidoAtual, "Preço de 3 agendas 2027 capa preta");
     assert.ok(!s.history.some((m) => m.agentV2));
@@ -327,6 +333,22 @@ describe("Posse do atendimento humano", () => {
 
 // ══════════════════════════════════════════════════════════════════════════
 describe("Integridade do briefing", () => {
+  test("mensagens do período humano continuam no contexto de um retorno futuro", () => {
+    const old = (min, m) => ({ ...m, createdAt: minAgo(min) });
+    const s = {
+      cycleId: "c2", currentCycleStartedAt: minAgo(5),
+      previousCycles: [{ cycleId: "c1", resolvedAt: minAgo(60), agentSummary: "Orçamento de 30 agendas" }],
+      history: [
+        old(200, { role: "user", content: "Preciso de 30 agendas" }),
+        old(150, { role: "assistant", sentByHuman: true, attendantName: "Ana", content: "Fechado: 30 agendas por R$ 600,00, retirada sexta" }),
+        old(3, { role: "user", content: "oi, sobre aquele pedido das agendas" }),
+      ],
+    };
+    const ctx = buildTurnContext(s, { now: new Date(), attendance: { state: "triagem" } });
+    assert.match(ctx.contextText, /Atendente \(Ana\)[^\n]*30 agendas por R\$ 600,00/);
+    assert.match(ctx.contextText, /resumo: Orçamento de 30 agendas/);
+  });
+
   test("correção de quantidade, mudança de característica, cancelamento e pedido novo que não apaga o anterior", () => {
     let l = mergeItems([], [item("caderno 10 matérias", "2", "capa azul"), item("estojo", "1")]);
     l = mergeItems(l, [item("caderno 10 matérias", "3", "capa azul")]);
