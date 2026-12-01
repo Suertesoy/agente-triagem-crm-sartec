@@ -75,7 +75,7 @@ Não há estado novo no CRM: tudo é derivado dos campos existentes.
 
 **Depois do encaminhamento:**
 - "Encaminhar de novo" não muda nada.
-- Frustração, reclamação do atendimento ou urgência destacam o card (prioridade alta e evento `attention_requested`).
+- V2.1: frustração, reclamação do atendimento ou urgência **não** destacam mais o card. A ação `sinalizar_atencao` foi removida; a IA só responde quando agrega.
 
 **Fornecedor:**
 - É uma categoria independente de PF/PJ: `demandType = "fornecedor"` e `contactCategory = "fornecedor"`.
@@ -103,7 +103,7 @@ O verificador **não** depende só de palavras-chave. Ele tem quatro camadas:
 
 ## 8. Modelos, cache e custo
 
-- **Candidatos:** `claude-haiku-5-5` e `claude-sonnet-5-5`, via `AGENT_V2_MODEL`. O padrão do código é `claude-sonnet-5-5`; a escolha final depende da comparação.
+- **Modelo:** `claude-haiku-5-5` é o padrão (V2.1, escolha registrada pelo responsável). `claude-sonnet-5-5` continua aceito via `AGENT_V2_MODEL`.
 - **Esforço:** `AGENT_V2_EFFORT`, padrão `low`.
 - **Ferramenta:** `tool_choice: auto` com `strict: true`, porque o Sonnet 5.5 recusa uso forçado de ferramenta com erro 400.
 - **Cache de prompt:** o breakpoint fica no fim do `system`, cobrindo ferramentas e prompt (cerca de 4 mil tokens). O mínimo para cache é 512 tokens no Haiku 5.5 e no Sonnet 5.5.
@@ -146,3 +146,83 @@ O juiz automático (`--judge`, padrão `claude-opus-5-5`) é **complementar**: a
 - A categoria "fornecedor" vai como `outro` no Supabase até uma migration autorizada.
 - Há a janela residual de corrida descrita na seção 4.
 - Não houve medição com modelos reais neste ambiente, porque não há credencial da Anthropic local. A comparação está pronta para rodar.
+
+## 12. V2.1 — simplificação do CRM e briefing de atendimento
+
+### 12.1 Cor do card
+
+Não há mais cor manual: a bolinha e o menu Alta/Média/Baixa/Concluindo foram removidos, e `priorityManual` deixou de ser editável e de influenciar cor e ordem. O valor histórico continua gravado e não é apagado.
+
+| Momento | Quem decide | Cor |
+|---|---|---|
+| Encaminhamento (V2) | A IA, **no mesmo turno** do Haiku (campo `cor_inicial` de `registrar_turno`, sem chamada extra). O código valida | branco (normal), amarelo (triagem incompleta), vermelho (insatisfação intensa e inequívoca) |
+| Humano move o card | A etapa (`api/update-status.js` e `api/update-card.js`) | ver 12.2 |
+| Novo ciclo (`cycleId` novo) | A cor do ciclo anterior deixa de valer | a IA classifica de novo no encaminhamento |
+
+**Validação do vermelho** (`lib/agent/card-color.js`):
+- exige um trecho **literal** (`evidencia`) de uma mensagem do cliente **deste ciclo**, com pelo menos 4 palavras e 18 letras;
+- não aceita simples pedido de atendente;
+- rejeita mensagem curta, emoji, pontuação, caixa alta isolada e ausência de resposta;
+- quando é rejeitado, a cor vira branco, ou amarelo se a triagem estiver incompleta. O motivo fica em `cardColor.downgraded`.
+
+**Precedência:**
+1. Cor posta por humano neste ciclo. A IA não a sobrescreve.
+2. Cor inicial da IA. É definida **uma vez** por ciclo.
+3. Sem cor no ciclo: triagem incompleta fica amarelo; caso contrário, vale a cor da etapa atual (cobre cards antigos).
+
+Uma cor de etapa só vale enquanto o card continua nela. Se uma reabertura devolve o card a "Novo" sem humano, ele volta a branco.
+
+**Persistência:** o campo `session.cardColor` guarda `{ color, source: "ai"|"stage", stage?, cycleId, setAt, proposed?, downgraded?, model? }` no Redis. O Supabase guarda o mesmo valor no registro bruto (`unmappedFields`). `/api/queue` devolve `cardColor` já calculado (`resolveCardColor`), igual para todos os atendentes e no recarregamento. Durante uma movimentação ainda em gravação, o painel mostra a cor da etapa de destino.
+
+**Nunca** usar a cor para escolher clientes para avaliação no Google: o pós-venda não lê `cardColor`.
+
+### 12.2 Etapas reais e cores
+
+| # | PF (chave → rótulo) | PJ (chave → rótulo) | Cor |
+|---|---|---|---|
+| 1 | `novo` → NOVO | `novo` → NOVO | branco |
+| 2 | `em_atendimento` → EM ATENDIMENTO | `em_cotacao` → EM COTAÇÃO | branco |
+| 3 | `orcamento_enviado` → ORÇAMENTO ENVIADO | `proposta_enviada` → PROPOSTA ENVIADA | amarelo |
+| 4 | `confirmado` → PEDIDO APROVADO / SEPARAÇÃO | `confirmado` → PEDIDO APROVADO / SEPARAÇÃO | verde |
+| 5 | `finalizado` → ENTREGA / RETIRADA | `entregue` → ENTREGA / RETIRADA | verde |
+| — | `resolvido` → RESOLVIDOS | `resolvido` → RESOLVIDOS | visual próprio |
+
+O mapeamento usa as chaves (`STAGE_COLORS`), nunca texto, posição ou rótulo. O painel tem uma cópia idêntica, conferida por teste.
+
+### 12.3 Briefing do atendimento
+
+O briefing substitui o "Resumo para o atendente", que deduzia "Pedido urgente", prazo e setor por expressões regulares e às vezes inventava dados.
+
+**Fonte:** `lib/agent/briefing.js` monta as seções. `/api/conversation` devolve o campo `briefing` sem horário.
+
+**Seções, na ordem:**
+1. identificação;
+2. perfil (PF/PJ, fornecedor, cliente recorrente quando houver);
+3. pedido atual;
+4. itens, com quantidades e características;
+5. já informado;
+6. pendências;
+7. último atendimento relevante.
+
+**Regras:**
+- Seção vazia não aparece.
+- Itens repetidos entre seções são removidos.
+- Briefing de outro ciclo é ignorado.
+- Não há alertas, classificação de sentimento nem "Atualizado há…". `session.briefing.updatedAt` existe só no backend.
+
+**Atualização contínua:** a IA preenche `briefing` a cada turno, no mesmo `registrar_turno`. Um turno sem conteúdo novo não apaga o anterior. O chat redesenha o briefing a cada leitura, inclusive quando não chegou mensagem nova, e só se o conteúdo mudou.
+
+**Abertura:**
+- No desktop, fica sempre visível na coluna lateral.
+- No celular e no PWA, abre no **primeiro acesso** ao atendimento (por conversa e ciclo) e depois fica recolhido, disponível pelo título.
+
+### 12.4 Card
+
+- Sem a bolinha de cor e sem o título "Cliente:". O nome é o título do card, com até 2 linhas; sem nome real, aparece o telefone (que não é gravado como nome).
+- Os selos (motivo, retorno, triagem) ficam numa linha própria abaixo do nome.
+- Sem a engrenagem de classificações. As categorias existentes, inclusive as personalizadas, continuam no seletor do card; nada foi apagado ou renomeado.
+- Sem destaque automático por urgência: o selo "Urgente", o prefixo "urgente:" e o "Pedido urgente" dos detalhes do card foram removidos. O motivo e a prioridade continuam gravados como dados.
+
+### 12.5 Pendente de especificação
+
+O complemento cita decisões de V2.1 que **não constam** deste repositório nem das mensagens recebidas: a política de entrega e o calendário de feriados. Elas não foram implementadas. O agente continua dizendo que não sabe o dia nem se é feriado.

@@ -11,6 +11,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLab } from "./lab.mjs";
+import { resolveCardColor } from "../../lib/agent/card-color.js";
+import { buildBriefingView } from "../../lib/agent/briefing.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.LAB_PORT || 4320);
@@ -92,6 +94,8 @@ async function state(phone) {
       estado: att.state, status: s.status || "ativo", perfil: s.clientType || "—", categoria: s.demandType || "—",
       encaminhado: s.handoffDone ? `${s.handoff?.reason || s.handoffReason} · prioridade ${s.handoffPriority || s.handoff?.priority || "normal"} · ${s.handoff?.trigger || ""}` : "não",
       atendente: s.activeAttendant?.name || null, cardTitle: s.cardTitle || "—", resumoInterno: s.agentSummary || "—", itens: s.agentItems || [],
+      corDoCard: resolveCardColor(s) + (s.cardColor?.downgraded ? ` (IA propôs ${s.cardColor.proposed}; rebaixada: ${s.cardColor.downgraded})` : ""),
+      briefing: buildBriefingView(s),
     },
     historico: (s.history || []).map((m) => ({ quem: label(m), nome: m.attendantName || null, texto: typeof m.content === "string" ? m.content : "[mídia]", at: m.createdAt, modelo: m.agentModel || null, botoes: m.messageType === "interactive_buttons" })),
     traces, totals, model: lab.model(),

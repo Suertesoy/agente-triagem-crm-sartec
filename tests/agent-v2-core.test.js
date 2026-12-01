@@ -162,11 +162,11 @@ describe("V2 — política do código sobre a decisão da IA", () => {
     const p = applyPolicy({ decision: decision({ intencao: "outro" }), session: {}, attendance: triage, pendingText: "meu pedido veio errado" });
     assert.deepEqual([p.action.type, p.action.reason], ["handoff", "reclamacao"]);
   });
-  test("aguardando: frustração sinaliza atenção; complemento recente fica em silêncio", () => {
+  test("aguardando: frustração responde SEM destacar o card (V2.1); complemento recente fica em silêncio", () => {
     const waiting = { state: ATTENDANCE_STATES.WAITING };
     const s = { handoffDone: true, lastAgentV2ReplyAt: ago(1) };
     const frust = applyPolicy({ decision: decision({ intencao: "reclamacao_atendimento", sinais: { frustracao: true, mudanca_de_assunto: false, cliente_repetiu_informacao: false, urgencia: false } }), session: s, attendance: waiting, now: NOW });
-    assert.equal(frust.action.type, "attention");
+    assert.equal(frust.action.type, "none", "V2.1: sem destaque automático por frustração");
     assert.equal(frust.responder, true);
     const compl = applyPolicy({ decision: decision({ intencao: "complemento_informacao" }), session: s, attendance: waiting, now: NOW, pendingText: "é o caderno azul" });
     assert.equal(compl.responder, false);
@@ -211,7 +211,7 @@ describe("V2 — contrato, prompt e requisição", () => {
     assert.equal(isConversationalV2Enabled({}), false);
     assert.equal(isConversationalV2Enabled({ AGENT_CONVERSATIONAL_V2: "true" }), true);
     assert.equal(getV2Model({ AGENT_V2_MODEL: "claude-haiku-5-5" }), "claude-haiku-5-5");
-    assert.equal(getV2Model({ AGENT_V2_MODEL: "gpt" }), "claude-sonnet-5-5");
+    assert.equal(getV2Model({ AGENT_V2_MODEL: "gpt" }), "claude-haiku-5-5", "padrão V2.1: Haiku 5.5");
     const c = costOf("claude-haiku-5-5", { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 3000 });
     assert.ok(Math.abs(c - (1000 * 0.10 + 200 * 0.50 + 3000 * 0.01) / 1e6) < 1e-12);
   });

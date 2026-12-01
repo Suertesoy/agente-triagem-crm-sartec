@@ -34,7 +34,7 @@ export async function createLab({ fakeModel = false } = {}) {
     META_APP_SECRET: randomBytes(16).toString("hex"), CRON_SECRET: randomBytes(16).toString("hex"),
     PANEL_SESSION_SECRET: randomBytes(32).toString("hex"),
     AGENT_CONVERSATIONAL_V2: "true", AGENT_V2_TRACE_CONTEXT: "true",
-    AGENT_V2_MODEL: process.env.AGENT_V2_MODEL || "claude-sonnet-5-5",
+    AGENT_V2_MODEL: process.env.AGENT_V2_MODEL || "claude-haiku-5-5",
     AGENT_BURST_QUIET_MS: "400", AGENT_BURST_FAST_QUIET_MS: "400", AGENT_BURST_MAX_MS: "1500",
   });
   if (fakeModel) process.env.ANTHROPIC_API_KEY = "lab-ensaio";

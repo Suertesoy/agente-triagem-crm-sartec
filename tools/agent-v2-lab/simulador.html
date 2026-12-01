@@ -133,7 +133,13 @@ function renderState(e) {
   const r = e.resumo;
   $("state").innerHTML = [
     ["estado", r.estado], ["status", r.status], ["perfil", r.perfil], ["categoria", r.categoria], ["encaminhado", r.encaminhado],
-    ["atendente", r.atendente || "—"], ["card", r.cardTitle], ["resumo", r.resumoInterno], ["itens", (r.itens || []).join("; ") || "—"],
+    ["atendente", r.atendente || "—"], ["card", r.cardTitle], ["cor do card", r.corDoCard || "—"], ["resumo", r.resumoInterno], ["itens", (r.itens || []).join("; ") || "—"],
+    ...(r.briefing ? [
+      ["briefing · pedido", r.briefing.pedidoAtual || "—"],
+      ["briefing · já informado", (r.briefing.informacoes || []).join("; ") || "—"],
+      ["briefing · pendências", (r.briefing.pendencias || []).join("; ") || "—"],
+      ["briefing · último atend.", r.briefing.contextoAnterior || "—"],
+    ] : []),
   ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
   const t = e.traces[0];
   if (!t) { $("turn").innerHTML = '<span class="note">nenhum turno da IA ainda</span>'; }

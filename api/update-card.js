@@ -8,6 +8,8 @@ import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { persistSession, persistContact, persistPipelineOrder } from "../lib/crm-shadow-write/persist-session.js";
+import { applyStageColor } from "../lib/agent/card-color.js";
+import { ensureCycle } from "../lib/agent/events.js";
 
 let redisClient = null;
 
@@ -63,7 +65,8 @@ const ALLOWED_FIELDS = [
   "demandType",
   "clientType",
   "pipelineStatus",
-  "priorityManual",
+  // "priorityManual" — removido na V2.1 (cor manual extinta). O valor histórico
+  // continua gravado na sessão e não é apagado; só não é mais editável.
 ];
 
 async function handler(req, res) {
@@ -115,6 +118,11 @@ async function handler(req, res) {
           session[field] = body[field];
           updated.push(field);
         }
+      }
+      // V2.1: etapa alterada pelo painel = movimentação humana → cor da etapa.
+      if (body.pipelineStatus !== undefined) {
+        ensureCycle(session);
+        applyStageColor(session, session.pipelineStatus, { by: "panel" });
       }
 
       await persistSession(redis, phone, session, { ttl: SESSION_TTL });

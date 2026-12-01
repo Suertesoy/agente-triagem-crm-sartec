@@ -123,7 +123,7 @@ describe("V2 pelo webhook — compreensão e ações", () => {
     assert.ok(!texts(calls)[0].includes("CNPJ"));
   });
 
-  test("aguardando a equipe: complemento simples fica em silêncio; reclamação de demora destaca o card e responde", async () => {
+  test("aguardando a equipe: complemento simples fica em silêncio; reclamação de demora responde sem destacar o card (V2.1)", async () => {
     const phone = "+5512981000005";
     await forceSetSession(phone, (s) => Object.assign(s, {
       clientType: "pf", handoffDone: true, status: "aguardando_humano", handoffAt: ago(30), handoffReason: "estoque_preco",
@@ -135,11 +135,13 @@ describe("V2 pelo webhook — compreensão e ações", () => {
     assert.deepEqual(texts(c1.calls), []);
     assert.deepEqual((await getSession(phone)).agentItems, ["caderno de desenho A3, capa preta"], "contexto atualizado");
 
-    const reply = "Poxa, desculpe a demora. Deixei seu atendimento destacado para a equipe.";
-    script(turn({ intencao: "reclamacao_atendimento", acao: "sinalizar_atencao", sinais: { frustracao: true, mudanca_de_assunto: false, cliente_repetiu_informacao: false, urgencia: false }, resposta: reply }));
+    const reply = "Poxa, desculpe a demora. Sua conversa continua na fila da equipe.";
+    script(turn({ intencao: "reclamacao_atendimento", sinais: { frustracao: true, mudanca_de_assunto: false, cliente_repetiu_informacao: false, urgencia: false }, resposta: reply }));
     const c2 = await sendText(phone, "ninguém vai me responder??", { msgId: "w2" });
     assert.deepEqual(texts(c2.calls), [reply]);
-    assert.equal((await getSession(phone)).handoffPriority, "alta");
+    const s = await getSession(phone);
+    assert.equal(s.handoffPriority, "normal", "V2.1: sem destaque automático");
+    assert.ok(!(s.events || []).some((e) => e.type === "attention_requested"));
   });
 
   test("atendente conduzindo (posse fresca no painel): nenhuma chamada ao modelo e nenhuma resposta", async () => {

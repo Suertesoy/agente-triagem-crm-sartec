@@ -40,6 +40,8 @@ import {
   deriveAttendanceState, publicReplyAllowed, ownershipFingerprint, mergeLiveOwnership,
 } from "../lib/agent/v2/attendance.js";
 import { PROMPT_VERSION as V2_PROMPT_VERSION } from "../lib/agent/v2/prompt.js";
+import { cycleClientTexts } from "../lib/agent/v2/context.js";
+import { applyAiInitialColor } from "../lib/agent/card-color.js";
 
 // ============================================================
 // REDIS
@@ -2641,6 +2643,28 @@ async function writeAgentV2Trace(phone, entry) {
   } catch (e) { console.error(`[AgentV2] ⚠️ trace não gravado: ${e.message}`); }
 }
 
+/**
+ * V2.1: briefing do atendente, atualizado a cada turno da IA (só o pedido do
+ * ciclo atual). Turno sem nada novo não apaga o que já havia. updatedAt fica
+ * só no backend — o painel não exibe horário de atualização.
+ */
+function updateBriefingV2(session, decision, { now = new Date(), model = null } = {}) {
+  const b = decision?.briefing;
+  if (!b) return;
+  const hasContent = Boolean(b.pedido_atual) || b.informacoes_coletadas.length > 0 || b.pendencias.length > 0;
+  const prev = session.briefing && (session.briefing.cycleId || null) === (session.cycleId || null) ? session.briefing : null;
+  if (!hasContent && prev) return;
+  session.briefing = {
+    pedidoAtual: b.pedido_atual || prev?.pedidoAtual || "",
+    informacoes: b.informacoes_coletadas,
+    pendencias: b.pendencias,
+    cycleId: session.cycleId || null,
+    updatedAt: now.toISOString(),
+    source: "agent_v2",
+    ...(model ? { model } : {}),
+  };
+}
+
 /** Passo 1 (pode rodar fora do lock): contexto + modelo. events = ações do sistema já executadas neste turno. */
 async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, now = new Date(), client = anthropic } = {}) {
   const attendance = deriveAttendanceState(session, now);
@@ -2712,6 +2736,7 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   if (decision.categoria === "fornecedor") { session.contactCategory = "fornecedor"; session.demandType = "fornecedor"; }
   if (decision.resumo_interno) session.agentSummary = decision.resumo_interno.slice(0, 200);
   if (decision.itens.length) session.agentItems = decision.itens.slice(0, 12);
+  updateBriefingV2(session, decision, { now, model });
 
   const policy = applyPolicy({ decision, session, attendance, pendingText: context.pendingText, now, mediaReadable });
   trace.notes.push(...policy.notes);
@@ -2727,13 +2752,6 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
       summary: decision.resumo_interno, items: decision.itens, noMessage: true,
     });
     handoffExecuted = true;
-  } else if (policy.action.type === "attention") {
-    if (session.handoffPriority !== "alta") {
-      session.handoffPriority = "alta";
-      if (session.handoff) session.handoff.priority = "alta";
-      recordEvent(session, "priority_raised", { actor: ACTORS.agent(), reason: policy.action.reason });
-    }
-    recordEvent(session, "attention_requested", { actor: ACTORS.agent(), reason: policy.action.reason });
   }
   if (decision.intencao === "fora_do_escopo" && !session.handoffDone) {
     if (!session.returning) { session.triageVisible = false; session.outOfScopeOnly = true; }
@@ -2755,6 +2773,15 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   if (fin.needsSafetyHandoff) {
     // Sem resposta válida e sem encaminhamento: grava o encaminhamento para o literal ser verdadeiro.
     await commitHandoff(phone, session, { reason: "outro", trigger: "agent_v2_guard_fallback", summary: decision.resumo_interno, noMessage: true });
+  }
+  // V2.1: cor inicial do card, lida pela IA neste mesmo turno e validada pelo código.
+  // Só com encaminhamento gravado e só uma vez por ciclo; cor posta por humano prevalece.
+  if (session.handoffDone) {
+    const cc = applyAiInitialColor(session, decision.cor_inicial, { clientMessages: cycleClientTexts(session), now, model });
+    if (cc) {
+      trace.cardColor = cc;
+      recordEvent(session, "card_color_set", { actor: ACTORS.agent(), color: cc.color, source: "ai", ...(cc.downgraded ? { downgraded: cc.downgraded } : {}) });
+    }
   }
   let replyText = fin.replyText;
   // Corrida com o painel: a posse é gravada sem lock. Relê, preserva e, se alguém
