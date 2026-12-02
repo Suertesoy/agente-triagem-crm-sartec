@@ -7,6 +7,7 @@
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { panelOf } from "../lib/panel.js";
+import { deriveTemplateFailure } from "../lib/template-delivery.js";
 
 let redisClient = null;
 
@@ -134,6 +135,7 @@ async function handler(req, res) {
         lastTemplateDeliveryStatus: session.lastTemplateDeliveryStatus || null,
         lastTemplateStatusAt:       session.lastTemplateStatusAt       || null,
         lastTemplateError:          session.lastTemplateError          || null,
+        ...deriveTemplateFailure(session),
         ...computeWindowInfo(session),
       });
     }

@@ -9,6 +9,7 @@
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { panelOf } from "../lib/panel.js";
+import { deriveTemplateFailure } from "../lib/template-delivery.js";
 
 let redisClient = null;
 
@@ -447,7 +448,9 @@ async function handler(req, res) {
       if (!isResolved && win.conversationWindowStatus === "waiting_template_reply") {
         winWaitingAlert++; reasons.push("Aguardando template"); hasAlert = true;
       }
-      if (session.lastTemplateDeliveryStatus === "failed") {
+      // Alerta operacional: só falha de template SEM recuperação comprovada e em atendimento aberto.
+      // (tmplCounts acima segue contando o status histórico.)
+      if (!isResolved && deriveTemplateFailure(session).templateFailureActive) {
         failedTmpl++; reasons.push("Template falhou"); hasAlert = true;
       }
       if (clientName === "—" || !session.clientName) {

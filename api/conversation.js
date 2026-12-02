@@ -9,6 +9,7 @@ import { withAuth } from "../lib/auth/guard.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 import { buildBriefingView } from "../lib/agent/briefing.js";
 import { panelOf } from "../lib/panel.js";
+import { deriveTemplateFailure } from "../lib/template-delivery.js";
 
 let redisClient = null;
 
@@ -263,6 +264,7 @@ async function handler(req, res) {
       lastTemplateDeliveryStatus: session.lastTemplateDeliveryStatus || null,
       lastTemplateStatusAt:       session.lastTemplateStatusAt       || null,
       lastTemplateError:          session.lastTemplateError          || null,
+      ...deriveTemplateFailure(session),
       // Pós-venda manual (avaliação no Google) — estado derivado, só leitura
       resolvedAt:     session.resolvedAt     || null,
       postSale:       (isArchiveKey || !reviewConfig.uiVisible) ? null : derivePostSaleView(session, { config: reviewConfig }),

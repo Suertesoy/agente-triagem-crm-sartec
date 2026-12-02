@@ -34,6 +34,10 @@ import {
 import { persistSession, persistContact } from "../lib/crm-shadow-write/persist-session.js";
 import { getReviewConfig, hasRecentReviewRequest } from "../lib/post-sale/review-request.js";
 import { applyReviewDeliveryStatus } from "../lib/post-sale/review-service.js";
+import {
+  DELIVERY_RANK, applyStatusToMessage, applyTemplateSessionStatus, injectFailedTemplateEvent,
+  isTemplateMessage, normalizeMetaStatusError,
+} from "../lib/template-delivery.js";
 // Agente conversacional V2 (atrás da flag AGENT_CONVERSATIONAL_V2 — desligada = fluxo anterior)
 import { isConversationalV2Enabled, getV2Model, getV2Effort, traceContextEnabled } from "../lib/agent/v2/config.js";
 import { decideTurn, applyPolicy, finalizeReply, summarizeCalls } from "../lib/agent/v2/engine.js";
@@ -3160,39 +3164,8 @@ async function handleSignedPost(req, res) {
 // STATUS DE ENTREGA — callbacks da Meta (sent/delivered/read/failed)
 // ============================================================
 
-// Ranking: nunca rebaixa status mais avançado (ex: read → delivered)
-const _STATUS_RANK = { sent: 1, delivered: 2, read: 3 };
-
-// Aplica o status de entrega a um objeto de mensagem, respeitando o ranking
-function applyStatusToMessage(msg, status, statusAt, errors) {
-  const currentRank = _STATUS_RANK[msg.deliveryStatus] || 0;
-  const newRank     = _STATUS_RANK[status]             || 0;
-
-  // Nunca rebaixa (read → delivered); failed sempre registra
-  if (status !== "failed" && newRank <= currentRank) return false;
-
-  msg.deliveryStatus   = status;
-  msg.deliveryStatusAt = statusAt;
-  if (status === "failed") {
-    msg.deliveryError = (errors?.length && errors[0]?.title) || "Falha na entrega";
-  } else {
-    msg.deliveryError = null;
-  }
-  return true;
-}
-
-// Extrai campos relevantes do array errors da Meta de forma segura.
-// Retorna objeto estruturado ou null — nunca loga token/payload.
-function normalizeMetaStatusError(errors) {
-  if (!errors?.length) return null;
-  const e       = errors[0];
-  const code    = e?.code                  ?? null;
-  const title   = e?.title                 ?? null;
-  const message = e?.message               ?? null;
-  const details = e?.error_data?.details   ?? null;
-  if (!code && !title && !message && !details) return null;
-  return { code, title, message, details };
-}
+// As regras de transição (ranking, idempotência, template atual × antigo, failed nunca sobrescreve
+// delivered/read) e a pendência derivada ficam em lib/template-delivery.js.
 
 // Log seguro para falha de template: code, title e details (truncado). Sem token/headers.
 function logTemplateFailure(phone, msgId, normErr, suffix) {
@@ -3206,115 +3179,6 @@ function logTemplateFailure(phone, msgId, normErr, suffix) {
   }
   if (!normErr) parts.push("(sem detalhe de erro)");
   console.log(parts.join(" | "));
-}
-
-// Aplica status de template na sessão usando apenas o msgId (sem entrada no histórico).
-// Usado quando idx === -1 mas sabemos que é um template pelo lastTemplateMessageId.
-function applyTemplateSessionStatusByMsgId(session, msgId, status, statusAt, errors) {
-  if (session.lastTemplateMessageId !== msgId) return false;
-  const normErr = normalizeMetaStatusError(errors);
-  session.lastTemplateDeliveryStatus = status;
-  session.lastTemplateStatusAt       = statusAt;
-  session.lastTemplateError          = status === "failed" ? normErr : null;
-  if (status === "failed") {
-    session.templateWaitingReply = false;
-    session.templateSentAt       = null;
-  }
-  return true;
-}
-
-// Aplica status de entrega ao nível de sessão para mensagens de template.
-// Chamado após applyStatusToMessage confirmar que o status foi atualizado no histórico.
-function applyTemplateSessionStatus(session, msg, status, statusAt, errors) {
-  // Só aplica se a mensagem for um template
-  if (!msg.messageType && !msg.sentByTemplate) return;
-  // Solicitação de avaliação (pós-venda) tem estado próprio no registro de
-  // feedback — não sobrescreve o status do último template comercial.
-  if (msg.postSaleReview) return;
-
-  const normErr = normalizeMetaStatusError(errors);
-  session.lastTemplateDeliveryStatus = status;
-  session.lastTemplateStatusAt       = statusAt;
-  session.lastTemplateError          = status === "failed" ? normErr : null;
-
-  if (status === "failed") {
-    // Libera a UI — computeWindowInfo vai retornar "closed" em vez de "waiting_template_reply"
-    session.templateWaitingReply = false;
-    session.templateSentAt       = null;
-  }
-}
-
-function getFriendlyTemplateErrorText(err) {
-  if (!err) return null;
-  let raw = null;
-  if (typeof err === "string") {
-    raw = err;
-  } else if (err && typeof err === "object") {
-    // Prioridade: details > message > title (do mais específico ao mais genérico)
-    raw = err.details || err.message || err.title || null;
-  }
-  if (!raw) return null;
-  const lower = String(raw).toLowerCase();
-  // Mapeamento amigável para erros comuns da Meta
-  if (lower.includes("recipient") && lower.includes("not registered")) {
-    return "este número não parece estar registrado no WhatsApp.";
-  }
-  if (lower.includes("does not exist") || (lower.includes("invalid") && lower.includes("wa"))) {
-    return "número inválido ou indisponível para WhatsApp.";
-  }
-  if (lower.includes("template") && (lower.includes("not found") || lower.includes("blocked"))) {
-    return "template não encontrado ou bloqueado na Meta.";
-  }
-  if (lower.includes("rate limit") || lower.includes("too many")) {
-    return "limite de envios da Meta atingido. Aguarde alguns minutos.";
-  }
-  const s = String(raw);
-  return s.length > 80 ? s.slice(0, 80) + "…" : s;
-}
-
-function injectFailedTemplateEvent(session, msgId, statusAt, errors) {
-  if (!session.history) session.history = [];
-  const history = session.history;
-
-  // Encontra a mensagem de template correspondente no histórico (para herdar os dados)
-  const templateMsg = history.find(m => m.metaMessageId === msgId);
-
-  // Verifica se de fato é um evento de template (evita injetar para mensagens normais que falharem)
-  const isTemplate = (templateMsg && (templateMsg.messageType === "template" || templateMsg.sentByTemplate)) ||
-                     (session.lastTemplateMessageId === msgId);
-
-  if (!isTemplate) return false;
-
-  // 1. Evitar duplicidade
-  const alreadyExists = history.some(m =>
-    m.messageType === "template_status" &&
-    m.templateStatus === "failed" &&
-    m.relatedMessageId === msgId
-  );
-  if (alreadyExists) return false;
-
-  // 2. Obter erro amigável
-  const normErr = normalizeMetaStatusError(errors);
-  const friendlyErr = getFriendlyTemplateErrorText(normErr);
-
-  // 3. Montar a mensagem do evento
-  const content = "Falha na entrega do template. Motivo: " + (friendlyErr || "erro desconhecido");
-
-  // 4. Montar o item de status
-  const eventItem = {
-    role: "system",
-    content: content,
-    messageType: "template_status",
-    templateStatus: "failed",
-    templateType: (templateMsg && templateMsg.templateType) || session.lastTemplateType || null,
-    templateName: (templateMsg && templateMsg.templateName) || session.lastTemplateName || null,
-    relatedMessageId: msgId,
-    deliveryError: friendlyErr || (normErr ? (normErr.details || normErr.message || normErr.title) : null) || "Falha na entrega",
-    createdAt: statusAt || new Date().toISOString()
-  };
-
-  history.push(eventItem);
-  return true;
 }
 
 async function handleDeliveryStatus(s) {
@@ -3350,8 +3214,8 @@ async function handleDeliveryStatus(s) {
       if (existingRaw) {
         try {
           const existing = JSON.parse(existingRaw);
-          const currentRank = _STATUS_RANK[existing.status] || 0;
-          const newRank     = _STATUS_RANK[status]          || 0;
+          const currentRank = DELIVERY_RANK[existing.status] || 0;
+          const newRank     = DELIVERY_RANK[status]          || 0;
           
           if (status !== "failed" && newRank <= currentRank) {
             // Mantém o melhor status já existente
@@ -3366,6 +3230,7 @@ async function handleDeliveryStatus(s) {
         status,
         deliveryStatusAt: statusAt,
         deliveryError,
+        error: status === "failed" ? normalizeMetaStatusError(errors) : undefined,
       };
 
       await redis.set(pendingKey, JSON.stringify(pendingPayload), "EX", 300);
@@ -3383,13 +3248,13 @@ async function handleDeliveryStatus(s) {
             const reMsg   = latestHistory[recheckIdx];
             const applied = applyStatusToMessage(reMsg, status, statusAt, errors);
             if (applied) {
-              applyTemplateSessionStatus(latestSession, reMsg, status, statusAt, errors);
+              applyTemplateSessionStatus(latestSession, reMsg, msgId, status, statusAt, errors);
               if (status === "failed") {
                 injectFailedTemplateEvent(latestSession, msgId, statusAt, errors);
               }
               latestSession.history = latestHistory;
               await persistSession(redis, phone, latestSession, { ttl: SESSION_TTL, previous: latestRaw });
-              const isReMsg = reMsg.messageType === "template" || reMsg.sentByTemplate;
+              const isReMsg = isTemplateMessage(reMsg);
               if (status === "failed") {
                 logTemplateFailure(phone, msgId, normalizeMetaStatusError(errors), "recheck");
               } else if (isReMsg) {
@@ -3417,8 +3282,8 @@ async function handleDeliveryStatus(s) {
           const freshRaw = await redis.get(sessionKey);
           if (freshRaw) {
             const freshSession = JSON.parse(freshRaw);
-            const appliedByMsgId = applyTemplateSessionStatusByMsgId(
-              freshSession, msgId, status, statusAt, errors
+            const appliedByMsgId = applyTemplateSessionStatus(
+              freshSession, null, msgId, status, statusAt, errors
             );
             if (appliedByMsgId) {
               injectFailedTemplateEvent(freshSession, msgId, statusAt, errors);
@@ -3439,7 +3304,7 @@ async function handleDeliveryStatus(s) {
     const applied = applyStatusToMessage(msg, status, statusAt, errors);
     if (!applied) return;
 
-    applyTemplateSessionStatus(session, msg, status, statusAt, errors);
+    applyTemplateSessionStatus(session, msg, msgId, status, statusAt, errors);
 
     if (status === "failed") {
       injectFailedTemplateEvent(session, msgId, statusAt, errors);
