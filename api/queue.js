@@ -17,6 +17,7 @@ import { resolveCardColor } from "../lib/agent/card-color.js";
 import { cycleItems, formatItem } from "../lib/agent/briefing.js";
 import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/post-sale/review-request.js";
 import { panelOf } from "../lib/panel.js";
+import { deriveTemplateFailure } from "../lib/template-delivery.js";
 
 let redisClient = null;
 
@@ -338,6 +339,8 @@ async function handler(req, res) {
         lastTemplateDeliveryStatus: session.lastTemplateDeliveryStatus || null,
         lastTemplateStatusAt:       session.lastTemplateStatusAt       || null,
         lastTemplateError:          session.lastTemplateError          || null,
+        // Pendência operacional derivada (o status histórico acima segue intacto)
+        ...deriveTemplateFailure(session),
         // Pós-venda manual — derivado do espelho na sessão (sem leitura extra no Redis)
         postSale:                   postSaleConfig.uiVisible ? derivePostSaleView(session, { now: nowDate, config: reviewConfig }) : null,
         ...computeWindowInfo(session),

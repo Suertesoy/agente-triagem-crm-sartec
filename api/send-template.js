@@ -28,6 +28,7 @@ import Redis from "ioredis";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { withAuth } from "../lib/auth/guard.js";
 import { persistSession } from "../lib/crm-shadow-write/persist-session.js";
+import { applyStatusToMessage, applyTemplateSessionStatus, injectFailedTemplateEvent } from "../lib/template-delivery.js";
 
 let redisClient = null;
 
@@ -346,6 +347,10 @@ async function markTemplateSent(phone, templateType, { clientName, clientType, v
         session.history.push(_tmplEntry);
       }
 
+      // A Meta pode confirmar o envio (ou recusá-lo) antes desta gravação: o webhook deixou o status em
+      // sartec:pending_status:<id>. Aplica agora, com as mesmas regras de transição, para não perder uma falha.
+      if (msgId) await applyPendingTemplateStatus(redis, session, msgId);
+
       await persistSession(redis, phone, session, { ttl: SESSION_TTL });
 
       historyPersisted = true;
@@ -361,6 +366,29 @@ async function markTemplateSent(phone, templateType, { clientName, clientType, v
     console.error("[send-template/markTemplateSent] ❌", err.message);
   }
   return historyPersisted;
+}
+
+async function applyPendingTemplateStatus(redis, session, msgId) {
+  const pendingKey = `sartec:pending_status:${msgId}`;
+  try {
+    const raw = await redis.get(pendingKey);
+    if (!raw) return;
+    const pending = JSON.parse(raw);
+    const entry = (session.history || []).find((m) => m.metaMessageId === msgId);
+    if (!entry) return;
+    const e = pending.error;
+    const errors = e
+      ? [{ code: e.code, title: e.title, message: e.message, error_data: { details: e.details } }]
+      : (pending.deliveryError ? [{ title: pending.deliveryError }] : undefined);
+    const at = pending.deliveryStatusAt || new Date().toISOString();
+    if (applyStatusToMessage(entry, pending.status, at, errors)) {
+      applyTemplateSessionStatus(session, entry, msgId, pending.status, at, errors);
+      if (pending.status === "failed") injectFailedTemplateEvent(session, msgId, at, errors);
+    }
+    await redis.del(pendingKey);
+  } catch (err) {
+    console.warn(`[send-template] ⚠️ Erro ao aplicar status pendente de ${msgId}: ${err.message}`);
+  }
 }
 
 // Rota administrativa do CRM: exige sessão válida (ver lib/auth/guard.js).

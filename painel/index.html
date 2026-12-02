@@ -9032,7 +9032,9 @@ function buildCard(c, col, cols) {
   if (isIncomplete) cls += isInTriage ? " em_triagem" : " triagem_incompleta";
   const isWindowClosed = !isResolved && (c.conversationWindowStatus !== "open" || c.windowRemainingMs <= 0);
   if (isWindowClosed) cls += " card-window-closed";
-  const isTemplateFailed = !isResolved && c.lastTemplateDeliveryStatus === "failed";
+  // Falha de template só vira alerta enquanto for pendência operacional (a API deriva templateFailureActive;
+  // o status histórico lastTemplateDeliveryStatus segue registrado). Resposta antiga da API: cai no legado.
+  const isTemplateFailed = !isResolved && isTemplateFailureActive(c);
   if (isTemplateFailed) cls += " template-failed";
   if (reopeningCards.has(c.phone)) cls += " card-reopening";
   card.className = cls;
@@ -13498,7 +13500,7 @@ function updateWindowUI(prefix, data) {
     `;
     lockComposer(prefix, "waiting");
 
-  } else if (data.lastTemplateDeliveryStatus === "failed") {
+  } else if (isTemplateFailureActive(data)) {
     // Falha confirmada no template — estado específico, não genérico
     const errText   = getTemplateErrorText(data.lastTemplateError);
     const errDetail = errText ? `Motivo: ${errText}` : "A Meta recusou o envio.";
@@ -13558,6 +13560,11 @@ function lockComposer(prefix, reason) {
 
 // Converte lastTemplateError (string legacy ou objeto {code,title,message,details})
 // num texto amigável e curto para o atendente.
+function isTemplateFailureActive(c) {
+  if (typeof c.templateFailureActive === "boolean") return c.templateFailureActive;
+  return c.lastTemplateDeliveryStatus === "failed";
+}
+
 function getTemplateErrorText(err) {
   if (!err) return null;
   let raw;
@@ -13652,6 +13659,7 @@ async function resendTemplate(prefix, skipCooldown = false) {
       conv.lastTemplateDeliveryStatus = "accepted";
       conv.lastTemplateStatusAt       = new Date().toISOString();
       conv.lastTemplateError          = null;
+      conv.templateFailureActive      = false;
     }
 
     // Atualiza barra de janela para "aceito pela Meta"
@@ -13663,6 +13671,7 @@ async function resendTemplate(prefix, skipCooldown = false) {
       lastTemplateDeliveryStatus: "accepted",
       lastTemplateStatusAt:       new Date().toISOString(),
       lastTemplateError:          null,
+      templateFailureActive:      false,
     });
 
     await ensureAttendantAssumedOnMessage(phone, prefix);
