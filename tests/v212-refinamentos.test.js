@@ -57,6 +57,7 @@ import {
   FakeRedis, rawClient, anthropicSpy, outboundMessages, sendText, sendAudio, sendInteractiveButton,
   callBurstSweep, getSession, forceSetSession, EXPECTED_LUNCH_REPLY,
 } from "./helpers/harness.js";
+import { completeTurn } from "./helpers/v2-fixtures.js";
 import { TURN_TOOL_NAME } from "../lib/agent/v2/tool.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -76,7 +77,7 @@ function script(...turns) {
     if (!params.tools) return anthropicSpy.textResponse("{}");
     seen.push(params);
     const next = queue.length > 1 ? queue.shift() : queue[0];
-    return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: next }], usage: { input_tokens: 10, output_tokens: 10 }, stop_reason: "tool_use" };
+    return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: completeTurn(next) }], usage: { input_tokens: 10, output_tokens: 10 }, stop_reason: "tool_use" };
   });
   return seen;
 }
@@ -341,7 +342,7 @@ describe("agrupamento (burst)", () => {
       if (!params.tools) return anthropicSpy.textResponse("{}");
       seen.push(params);
       if (!injected) { injected = true; await sendText(phone, "ah, e também uma mochila", { msgId: "g2" }); }
-      return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: turn({ resposta: `resposta ${seen.length}` }) }], usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "tool_use" };
+      return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: completeTurn(turn({ resposta: `resposta ${seen.length}` })) }], usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "tool_use" };
     });
     await sendText(phone, "quero um caderno universitário", { msgId: "g1" });
     await sleep(70);

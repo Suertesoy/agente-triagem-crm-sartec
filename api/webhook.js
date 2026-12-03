@@ -2918,13 +2918,22 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   };
   const done = async (reply) => {
     trace.usage = summarizeCalls(calls);
-    trace.calls = calls.map((c) => ({ latencyMs: c.latencyMs, usage: c.usage, cost: c.cost, stopReason: c.stopReason, thinkingChars: c.thinkingChars }));
+    // B1: instrumentação por chamada — só metadados (nunca o conteúdo): parada, blocos, motivo do retry, validação.
+    trace.calls = calls.map((c) => ({
+      latencyMs: c.latencyMs, usage: c.usage, cost: c.cost, stopReason: c.stopReason, thinkingChars: c.thinkingChars,
+      blockTypes: c.blockTypes, textChars: c.textChars, maxTokens: c.maxTokens, forcedTool: c.forceTool || undefined,
+      retryReason: c.retryReason || undefined,
+      valid: c.validation ? c.validation.ok : undefined, invalidReason: c.validation && !c.validation.ok ? c.validation.reason : undefined,
+      missing: c.validation?.missing?.length ? c.validation.missing : undefined,
+    }));
     if (traceContextEnabled() && context) trace.context = context.contextText;
     if (traceContextEnabled() && plan.sessionSnapshot) trace.sessionAtTurn = plan.sessionSnapshot;
     await writeAgentV2Trace(phone, trace);
     const u = trace.usage;
     console.log(`[AgentV2] ${phoneRef(phone)} ${model} estado=${trace.attendance} ação=${trace.action?.type || "-"} resposta=${reply ? "sim" : "não"} ` +
-      `${u.input}in/${u.output}out cacheR=${u.cacheRead} cacheW=${u.cacheWrite} ${u.latencyMs}ms US$${u.cost.toFixed(5)}${trace.fallback ? ` fallback=${trace.fallback}` : ""}`);
+      `${u.input}in/${u.output}out cacheR=${u.cacheRead} cacheW=${u.cacheWrite} ${u.latencyMs}ms US$${u.cost.toFixed(5)}` +
+      ` stop=${calls.map((c) => c.stopReason || "-").join(",")}${calls.some((c) => c.retryReason) ? ` retry=${calls.filter((c) => c.retryReason).map((c) => c.retryReason).join(",")}` : ""}` +
+      `${trace.fallback ? ` fallback=${trace.fallback}` : ""}`);
     return reply;
   };
 
@@ -2942,7 +2951,8 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   if (plan.error || !decision) {
     // Falha da IA (API indisponível, sem crédito, sem ferramenta): fallback técnico, nunca o caminho normal.
     trace.fallback = plan.error ? "api_indisponivel" : "sem_decisao";
-    trace.notes.push(String(plan.error?.message || "modelo não usou a ferramenta").slice(0, 160));
+    trace.notes.push(String(plan.error?.message || (plan.failure ? `decisão inválida: ${plan.failure.reason}${plan.failure.missing?.length ? ` (faltam: ${plan.failure.missing.join(", ")})` : ""}` : "modelo não usou a ferramenta")).slice(0, 200));
+    if (plan.failure) trace.failure = { reason: plan.failure.reason, stopReason: plan.failure.stopReason, attempts: plan.failure.attempts };
     if (session.handoffDone) { await saveSession(phone, session); return done(null); }
     const r = await commitHandoff(phone, session, { reason: "erro_tecnico", trigger: plan.error ? "agent_v2_unavailable" : "agent_v2_no_decision" });
     trace.action = { type: "handoff", reason: "erro_tecnico", source: "fallback" };
@@ -3007,6 +3017,7 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   const fin = await finalizeReply({
     client, model, effort, context, decision, policy, handoffExecuted, alreadyHandedOff,
     attendantNames: attendantNamesOf(session), mediaReadable,
+    spent: { calls: calls.length, ms: calls.reduce((a, c) => a + (c.latencyMs || 0), 0), cost: calls.reduce((a, c) => a + (c.cost || 0), 0) },
   });
   calls.push(...fin.calls);
   trace.revised = fin.revised;

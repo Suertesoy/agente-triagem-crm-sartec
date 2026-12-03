@@ -7,6 +7,7 @@ import {
   FakeRedis, rawClient, anthropicSpy, outboundMessages, sendText, callBurstSweep, callQueue, callResolve,
   getSession, forceSetSession, invoke, newAuthHeaders, REPO,
 } from "./helpers/harness.js";
+import { completeTurn } from "./helpers/v2-fixtures.js";
 import { TURN_TOOL_NAME, TURN_TOOL, parseTurn } from "../lib/agent/v2/tool.js";
 import {
   STAGE_COLORS, stageColor, applyStageColor, applyAiInitialColor, validateInitialColor, checkRedEvidence, resolveCardColor,
@@ -34,7 +35,7 @@ const turn = (over = {}) => ({
   ...over,
 });
 const toolResponse = (input) => ({
-  content: [{ type: "tool_use", id: "toolu_v21", name: TURN_TOOL_NAME, input }],
+  content: [{ type: "tool_use", id: "toolu_v21", name: TURN_TOOL_NAME, input: completeTurn(input) }],
   usage: { input_tokens: 900, output_tokens: 120, cache_read_input_tokens: 3000, cache_creation_input_tokens: 0 },
   stop_reason: "tool_use",
 });

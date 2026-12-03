@@ -7,6 +7,7 @@ import {
   FakeRedis, rawClient, anthropicSpy, outboundMessages, sendText, sendInteractiveButton,
   callBurstSweep, getSession, forceSetSession,
 } from "./helpers/harness.js";
+import { completeTurn } from "./helpers/v2-fixtures.js";
 import { TURN_TOOL_NAME } from "../lib/agent/v2/tool.js";
 import { GUARD_FALLBACK_TEXT } from "../lib/agent/v2/engine.js";
 
@@ -21,7 +22,7 @@ const turn = (over = {}) => ({
   fatos_usados: [], resumo_interno: "resumo de teste", itens: [], ...over,
 });
 const toolResponse = (input) => ({
-  content: [{ type: "tool_use", id: "toolu_v2", name: TURN_TOOL_NAME, input }],
+  content: [{ type: "tool_use", id: "toolu_v2", name: TURN_TOOL_NAME, input: completeTurn(input) }],
   usage: { input_tokens: 900, output_tokens: 120, cache_read_input_tokens: 3000, cache_creation_input_tokens: 0 },
   stop_reason: "tool_use",
 });
