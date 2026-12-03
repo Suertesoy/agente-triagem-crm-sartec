@@ -99,6 +99,15 @@ describe("A1 — mensagens que esgotam as tentativas ficam recuperáveis e VISÍ
     assert.equal(conv._body.inboxPending[0].conteudo.texto, "mensagem fictícia importante");
     assert.equal(conv._body.templateFailureActive, false);
   });
+  test("retenção: pendente 7 dias; ESGOTADA 90 dias (não some em silêncio ao passar de 7 dias)", async () => {
+    await exhaust("w.ttl2");
+    await recordInbound(rawClient, msg("w.ttl1", "x", "5519960000077"));
+    assert.ok((await rawClient.ttl(inboxMsgKey("w.ttl1"))) <= 7 * 24 * 3600);
+    const ttl = await rawClient.ttl(inboxMsgKey("w.ttl2"));
+    assert.ok(ttl > 80 * 24 * 3600 && ttl <= 90 * 24 * 3600, `ttl ${ttl}`);
+    const alerts = await listInboxAlerts(rawClient, { now: Date.now() + 30 * 24 * 3600e3 });
+    assert.equal(alerts.filter((a) => a.esgotadas).length, 1, "ainda alerta depois de 30 dias");
+  });
   test("telefone SEM sessão (primeira mensagem perdida): o alerta leva o conteúdo, sem depender de abrir uma conversa", async () => {
     await exhaust("w.nosession", "5519960000099", "Preciso de caixas organizadoras, 50 unidades");
     const [a] = await listInboxAlerts(rawClient);
