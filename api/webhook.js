@@ -16,7 +16,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { uploadMedia, getMediaUrl, downloadMedia as downloadStoredMedia } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { receiveInboundDurably, DeferredProcessingError, isLockTimeout } from "../lib/inbox.js";
-import { scheduleBurst, clearBurst, extendBurstForIncomingMedia } from "../lib/agent-burst.js";
+import { scheduleBurst, clearBurst, extendBurstForIncomingMedia, getBurstRecord } from "../lib/agent-burst.js";
 import { panelOf } from "../lib/panel.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
 import {
@@ -1037,6 +1037,10 @@ function addMessage(session, role, content, meta = {}) {
   // Fallback legado: só salva base64 se não há storage key (R2 falhou ou R2_DISABLED)
   if (!meta.mediaStorageKey && meta.mediaData) item.mediaData    = meta.mediaData;
   if (meta.mediaFilename)           item.mediaFilename           = meta.mediaFilename;  // BUG2 FIX
+  // A2: falha ao baixar/guardar a mídia — preserva a referência (id na Meta) e o motivo para recuperação.
+  if (meta.mediaFailed)             item.mediaFailed             = true;
+  if (meta.mediaFailureReason)      item.mediaFailureReason      = meta.mediaFailureReason;
+  if (meta.mediaId)                 item.mediaId                 = meta.mediaId;
   if (meta.transcription)           item.transcription           = meta.transcription;
   if (meta.transcriptionError)      item.transcriptionError      = meta.transcriptionError;
   if (meta.pjLunchAutoReply)        item.pjLunchAutoReply        = true;
@@ -1057,6 +1061,24 @@ function addMessage(session, role, content, meta = {}) {
   if (session.history.length > MAX_MESSAGES) updateHistorySummary(session);
 
   return { historyIndex, createdAt: item.createdAt };
+}
+
+/**
+ * A2: a mídia não pôde ser baixada/guardada. O registro NÃO se perde: entra no histórico com a referência (id da
+ * Meta, tipo, legenda, nome) e o motivo — a equipe vê que existe um arquivo e pode recuperá-lo (a Meta guarda a mídia
+ * por ~30 dias); o contexto do agente a trata como "não lida". Idempotente (mesmo wamid não duplica).
+ */
+async function recordMediaFailure(phone, { type, message, caption = "", reason = "" }) {
+  const media = message?.[type] || {};
+  await withSessionLock(getRedis(), phone, async () => {
+    const session = await loadSession(phone);
+    addMessage(session, "user", caption || "", {
+      metaMessageId: message.id || null, mediaType: type === "document" ? "document" : type,
+      mediaMimeType: media.mime_type || undefined, mediaFilename: media.filename || undefined,
+      mediaCaption: caption || "", mediaFailed: true, mediaFailureReason: String(reason).slice(0, 160), mediaId: media.id || undefined,
+    });
+    await saveSession(phone, session);
+  });
 }
 
 function outgoingReply(text, historyRef) {
@@ -1098,9 +1120,12 @@ async function handlePjInstantHandoff(session, phone) {
     // Almoço PJ: o aviso operacional fixo substitui a mensagem da IA (sem chamada ao modelo).
     const _lunchNotice = await sendPjLunchNoticeIfDue(phone, session);
     if (_lunchNotice) return _lunchNotice;
-    return runConversationalTurnV2(phone, session, {
+    // A2: a mensagem da IA é gerada FORA do lock (turno imediato com a ação do sistema já gravada).
+    await scheduleBurst(getRedis(), phone, Date.now(), {
+      immediate: true, postHandoff: true, pj: true,
       events: ["o cliente se identificou como Pessoa jurídica e o sistema encaminhou para a equipe de empresas"],
     });
+    return null;
   }
   session.clientType = "pj";
   if (!session.demandType) session.demandType = "cotacao_pj";
@@ -1158,18 +1183,9 @@ function pendingUserTurn(session) {
   return { text, hasMedia: msgs.some((m) => m.mediaType === "image" || m.mediaType === "document" || (Array.isArray(m.content) && hasMedia(m))) };
 }
 
-/**
- * Mídia chegando (download/transcrição em andamento): se o cliente tem um turno
- * agrupado pendente, adia o fechamento para não responder antes de o arquivo
- * entrar no histórico. Melhor esforço: falha aqui nunca bloqueia a mensagem.
- */
-async function holdBurstForIncomingMedia(phone) {
-  try {
-    await withSessionLock(getRedis(), phone, () => extendBurstForIncomingMedia(getRedis(), phone));
-  } catch (e) {
-    console.error(`[Burst] ⚠️ não foi possível adiar o turno pela mídia ${phoneRef(phone)}: ${e.message}`);
-  }
-}
+// A2: o "adiar o turno pela mídia" deixou de depender do lock. O recebimento durável (lib/inbox.js) já registra a
+// mensagem — inclusive mídia — como PENDENTE antes do download/upload ao R2; enquanto houver mensagem pendente do
+// telefone, o fechamento do turno espera (agent-burst-sweep: listPendingForPhone).
 
 // V2.1.2: limites do turno agrupado com vários arquivos (uma única chamada ao Haiku).
 // Acima disso, nada é anexado e a conversa vai para a equipe com o conjunto completo.
@@ -1357,7 +1373,8 @@ async function classifyPfPjAndRespond(session, phone, textToCheck, contentForHis
  * Pós-handoff nunca precisa agendar — o agente já está em silêncio.
  */
 function shouldDeferForBurst(session) {
-  if (!session.handoffDone) return session.clientType !== "pj"; // PJ: encaminhamento imediato
+  // A2: no V2 o PJ também é agrupado (debounce curto, ver lib/agent-burst.js getPjBurstConfig).
+  if (!session.handoffDone) return isConversationalV2Enabled() ? true : session.clientType !== "pj"; // legado: PJ = encaminhamento imediato
   // V2: já encaminhada e aguardando a equipe (a IA ainda pode falar): as mensagens
   // também são agrupadas, em vez de uma chamada ao modelo por fragmento.
   return isConversationalV2Enabled() && publicReplyAllowed(deriveAttendanceState(session).state);
@@ -1581,9 +1598,12 @@ async function handleResolvedReturn(phone, session, { text = "", hasMedia = fals
       await commitHandoff(phone, session, { reason, priority: trigger?.priority || "normal", trigger: "return_after_resolve", noMessage: true });
       const _lunchNotice = await sendPjLunchNoticeIfDue(phone, session);
       if (_lunchNotice) return _lunchNotice;
-      return runConversationalTurnV2(phone, session, {
+      // A2: a mensagem da IA é gerada FORA do lock (turno imediato com a ação do sistema já gravada).
+      await scheduleBurst(getRedis(), phone, Date.now(), {
+        immediate: true, postHandoff: true, pj: session.clientType === "pj",
         events: [`o cliente voltou depois de um atendimento resolvido e o sistema reabriu e encaminhou para a equipe (motivo: ${reason})`],
       });
+      return null;
     }
     return commitHandoff(phone, session, {
       reason,
@@ -2102,7 +2122,21 @@ async function handleSiteCatalogQuote(from, text, name, msgMeta, catalogType) {
 // DOWNLOAD DE MÍDIA DA META
 // ============================================================
 
+// A2: uma falha transitória da Meta ao baixar a mídia não deve virar "arquivo não lido": uma nova tentativa curta.
 async function downloadMedia(mediaId) {
+  const attempts = 2;
+  const delayMs = Number(process.env.MEDIA_DOWNLOAD_RETRY_MS ?? 700);
+  for (let i = 1; ; i++) {
+    try { return await downloadMediaOnce(mediaId); }
+    catch (err) {
+      if (i >= attempts) throw err;
+      console.warn(`[Media] ⚠️ download falhou (${err.message}) — nova tentativa`);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
+
+async function downloadMediaOnce(mediaId) {
   const token = process.env.WHATSAPP_ACCESS_TOKEN;
 
   const metaRes = await fetch(`https://graph.facebook.com/v19.0/${mediaId}`, {
@@ -2528,6 +2562,16 @@ async function chatWithAgent(phone, userText, mediaPayload = null, name = "", me
   // pulam a espera: a necessidade de atendimento humano já está clara.
   const _explicitHuman = detectExplicitHumanRequest(textToCheck);
   const _trigger = deterministicHandoffTrigger(textToCheck, { explicitHuman: _explicitHuman });
+  if (isConversationalV2Enabled()) {
+    // A2: NENHUMA chamada ao modelo sob o lock da sessão. O turno é agendado (imediato quando há gatilho:
+    // pedido de humano, reclamação, urgência) e fechado FORA do lock por closeBurstInline/sweep.
+    await scheduleBurst(getRedis(), phone, Date.now(), {
+      fast: Boolean(mediaPayload) || isSubstantiveText(textToCheck), postHandoff: Boolean(session.handoffDone),
+      pj: session.clientType === "pj", immediate: Boolean(_trigger),
+    });
+    console.log(`[Burst] ⏳ ${_trigger ? "turno imediato" : "agregando turno"} ${phoneRef(phone)}`);
+    return null;
+  }
   if (shouldDeferForBurst(session) && !_trigger) {
     // Pedido já completo (texto substantivo ou mídia): espera menos que um turno fragmentado.
     await scheduleBurst(getRedis(), phone, Date.now(), {
@@ -2624,30 +2668,48 @@ async function requestAgentDecision(messages) {
 }
 
 // Extração estruturada de lista escolar (texto livre ou mídia) — só persistência interna.
-async function enrichSchoolList(phone, session, { effectiveText = "", mediaPayload = null } = {}, { persist = true } = {}) {
-  if (!looksLikeSchoolListContext(effectiveText, mediaPayload, session)) return false;
+// A2: a chamada de IA (computeSchoolListExtraction) é SEPARADA da aplicação à sessão (applySchoolListExtraction),
+// para rodar fora do lock; só a aplicação (sem IA) acontece sob o lock.
+async function computeSchoolListExtraction(session, { effectiveText = "", mediaPayload = null } = {}) {
+  if (!looksLikeSchoolListContext(effectiveText, mediaPayload, session)) return null;
   try {
     const incoming = await extractSchoolListData({
       userText:           effectiveText,
       mediaPayload,
       previousSchoolList: session.schoolList || null,
     });
-    session.schoolList = mergeSchoolListData(session.schoolList || null, incoming);
-    syncSchoolListToSessionFields(session);
-    console.log(`[SchoolList] ✅ +${phone} confidence=${incoming.confidence} itens=${incoming.items.length}`);
+    return { incoming };
   } catch (err) {
-    console.error(`[SchoolList] ❌ extração falhou +${phone}:`, err.message);
-    const fallback = {
-      studentName: null, school: null, grade: null, items: [],
-      notes:      "Lista recebida, mas extração estruturada falhou. Revisar arquivo original.",
-      confidence: "low",
-      source:     mediaPayload ? (mediaPayload.mimeType === "application/pdf" ? "pdf" : "image") : "text",
-      rawText:    (effectiveText || "").substring(0, 800) || null,
-      updatedAt:  new Date().toISOString(),
-    };
-    session.schoolList = mergeSchoolListData(session.schoolList || null, fallback);
-    syncSchoolListToSessionFields(session);
+    return { error: err.message, effectiveText, mediaPayload };
   }
+}
+
+function applySchoolListExtraction(phone, session, result, { effectiveText = "", mediaPayload = null } = {}) {
+  if (!result) return false;
+  if (result.incoming) {
+    session.schoolList = mergeSchoolListData(session.schoolList || null, result.incoming);
+    syncSchoolListToSessionFields(session);
+    console.log(`[SchoolList] ✅ ${phoneRef(phone)} confidence=${result.incoming.confidence} itens=${result.incoming.items.length}`);
+    return true;
+  }
+  console.error(`[SchoolList] ❌ extração falhou ${phoneRef(phone)}:`, result.error);
+  const fallback = {
+    studentName: null, school: null, grade: null, items: [],
+    notes:      "Lista recebida, mas extração estruturada falhou. Revisar arquivo original.",
+    confidence: "low",
+    source:     mediaPayload ? (mediaPayload.mimeType === "application/pdf" ? "pdf" : "image") : "text",
+    rawText:    (effectiveText || "").substring(0, 800) || null,
+    updatedAt:  new Date().toISOString(),
+  };
+  session.schoolList = mergeSchoolListData(session.schoolList || null, fallback);
+  syncSchoolListToSessionFields(session);
+  return true;
+}
+
+async function enrichSchoolList(phone, session, { effectiveText = "", mediaPayload = null } = {}, { persist = true } = {}) {
+  const result = await computeSchoolListExtraction(session, { effectiveText, mediaPayload });
+  if (!result) return false;
+  applySchoolListExtraction(phone, session, result, { effectiveText, mediaPayload });
   if (persist) {
     try { await saveSession(phone, session); }
     catch (e) { console.error(`[SchoolList] ⚠️ não foi possível gravar a lista: ${e.message}`); }
@@ -2902,7 +2964,22 @@ async function planConversationalTurnV2(phone, session, { events = [], mediaPayl
   try {
     const storeExceptions = await getStoreHoursExceptions();
     const out = await decideTurn({ client, model, effort, session, now, attendance, events, contact, pjLunch, media: v2MediaFor(mediaPayload), mediaReadable, storeExceptions });
-    return { ...base, ...out };
+    const plan = { ...base, ...out };
+    if (out.decision) {
+      // A2: tudo o que usa IA acontece AQUI (fora do lock): política, resposta verificada e extração da lista.
+      // A aplicação sob o lock só grava o resultado (e descarta tudo se o turno ficou obsoleto).
+      plan.policy = applyPolicy({ decision: out.decision, session, attendance, pendingText: out.context.pendingText, now, mediaReadable });
+      const _schoolMedia = Array.isArray(mediaPayload) ? null : (mediaPayload || null);
+      plan.schoolExtraction = await computeSchoolListExtraction(session, { effectiveText: out.context.pendingText, mediaPayload: _schoolMedia });
+      plan.schoolArgs = { effectiveText: out.context.pendingText, mediaPayload: _schoolMedia };
+      plan.fin = await finalizeReply({
+        client, model, effort, context: out.context, decision: out.decision, policy: plan.policy,
+        handoffExecuted: plan.policy.action.type === "handoff", alreadyHandedOff: Boolean(session.handoffDone),
+        attendantNames: attendantNamesOf(session), mediaReadable,
+        spent: { calls: out.calls.length, ms: out.calls.reduce((a, c) => a + (c.latencyMs || 0), 0), cost: out.calls.reduce((a, c) => a + (c.cost || 0), 0) },
+      });
+    }
+    return plan;
   } catch (err) {
     return { ...base, error: err };
   }
@@ -2954,8 +3031,11 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
     trace.notes.push(String(plan.error?.message || (plan.failure ? `decisão inválida: ${plan.failure.reason}${plan.failure.missing?.length ? ` (faltam: ${plan.failure.missing.join(", ")})` : ""}` : "modelo não usou a ferramenta")).slice(0, 200));
     if (plan.failure) trace.failure = { reason: plan.failure.reason, stopReason: plan.failure.stopReason, attempts: plan.failure.attempts };
     if (session.handoffDone) { await saveSession(phone, session); return done(null); }
-    const r = await commitHandoff(phone, session, { reason: "erro_tecnico", trigger: plan.error ? "agent_v2_unavailable" : "agent_v2_no_decision" });
-    trace.action = { type: "handoff", reason: "erro_tecnico", source: "fallback" };
+    const ft = plan.forcedTrigger || null; // gatilho determinístico (pedido de humano etc.): não depende do modelo
+    const r = await commitHandoff(phone, session, ft
+      ? { reason: ft.reason, priority: ft.priority || "normal", trigger: "agent_v2_trigger_fallback" }
+      : { reason: "erro_tecnico", trigger: plan.error ? "agent_v2_unavailable" : "agent_v2_no_decision" });
+    trace.action = { type: "handoff", reason: ft ? ft.reason : "erro_tecnico", source: ft ? "trigger_fallback" : "fallback" };
     trace.reply = outgoingReplyText(r);
     return done(r);
   }
@@ -2967,7 +3047,7 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   if (decision.resumo_interno) session.agentSummary = decision.resumo_interno.slice(0, 200);
   updateBriefingV2(session, decision, { now, model });
 
-  const policy = applyPolicy({ decision, session, attendance, pendingText: context.pendingText, now, mediaReadable });
+  const policy = plan.policy || applyPolicy({ decision, session, attendance, pendingText: context.pendingText, now, mediaReadable });
   trace.notes.push(...policy.notes);
   trace.action = policy.action;
 
@@ -3010,11 +3090,14 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
   }
   // Lista escolar: mesma extração estruturada interna do fluxo anterior (não altera a resposta).
   // Com vários arquivos, não há extração extra por arquivo: a equipe cota a partir do histórico.
-  const _schoolMedia = Array.isArray(plan.mediaPayload) ? null : (plan.mediaPayload || null);
-  await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: _schoolMedia }, { persist: false });
+  if (plan.schoolArgs) applySchoolListExtraction(phone, session, plan.schoolExtraction, plan.schoolArgs); // resultado do plano (sem IA sob o lock)
+  else {
+    const _schoolMedia = Array.isArray(plan.mediaPayload) ? null : (plan.mediaPayload || null);
+    await enrichSchoolList(phone, session, { effectiveText: context.pendingText, mediaPayload: _schoolMedia }, { persist: false });
+  }
 
   // Resposta: o mesmo núcleo do simulador e da comparação (engine.finalizeReply).
-  const fin = await finalizeReply({
+  const fin = plan.fin || await finalizeReply({
     client, model, effort, context, decision, policy, handoffExecuted, alreadyHandedOff,
     attendantNames: attendantNamesOf(session), mediaReadable,
     spent: { calls: calls.length, ms: calls.reduce((a, c) => a + (c.latencyMs || 0), 0), cost: calls.reduce((a, c) => a + (c.cost || 0), 0) },
@@ -3436,7 +3519,6 @@ async function processInboundMessage(message, value) {
             let _transcriptionFailed = false;
             let _transcriptionSkipped = !_needsTranscription;
             try {
-              await holdBurstForIncomingMedia(from);
               const _audioMedia = await downloadMedia(message.audio.id);
               _audioMimeType    = _audioMedia.mimeType;
               _audioBase64      = _audioMedia.base64;
@@ -3612,6 +3694,15 @@ async function processInboundMessage(message, value) {
               await saveSession(from, session);
 
               const _audioTrigger = deterministicHandoffTrigger(_audioTranscription, { explicitHuman: detectExplicitHumanRequest(_audioTranscription) });
+              if (isConversationalV2Enabled()) {
+                // A2: sem modelo sob o lock — o turno (imediato se houver gatilho) fecha fora dele.
+                await scheduleBurst(getRedis(), from, Date.now(), {
+                  fast: isSubstantiveText(_audioTranscription), postHandoff: Boolean(session.handoffDone),
+                  pj: session.clientType === "pj", immediate: Boolean(_audioTrigger),
+                });
+                console.log(`[Burst] ⏳ ${_audioTrigger ? "turno imediato" : "agregando turno"} (áudio) ${phoneRef(from)}`);
+                return null;
+              }
               if (shouldDeferForBurst(session) && !_audioTrigger) {
                 await scheduleBurst(getRedis(), from, Date.now(), { fast: isSubstantiveText(_audioTranscription) });
                 console.log(`[Burst] ⏳ agregando turno (áudio) +${from}`);
@@ -3629,7 +3720,6 @@ async function processInboundMessage(message, value) {
           // ── IMAGEM — baixa, sobe para R2 e envia para Claude ─
           if (type === "image") {
             try {
-              await holdBurstForIncomingMedia(from);
               const media   = await downloadMedia(message.image.id);
               const caption = message.image.caption || "";
               console.log(`[webhook/media] image received id=${message.image.id} mime=${media.mimeType} size=${media.buffer.byteLength}`);
@@ -3645,6 +3735,7 @@ async function processInboundMessage(message, value) {
               if (reply) await dispatchAgentReply(from, reply);
             } catch (err) {
               console.error("[Imagem] ❌", err.message);
+              if (!isLockTimeout(err)) await recordMediaFailure(from, { type: "image", message, caption: message.image?.caption || "", reason: err.message });
               // Não promete equipe sem estado: registra o encaminhamento primeiro.
               const _imgFallback = await recoverFromAgentError(from, err, {
                 reason: "midia_nao_interpretada", trigger: "image_failed",
@@ -3659,7 +3750,6 @@ async function processInboundMessage(message, value) {
           // ── PDF — sobe para R2 e envia para Claude processar ─
           if (type === "document" && message.document?.mime_type === "application/pdf") {
             try {
-              await holdBurstForIncomingMedia(from);
               const media = await downloadMedia(message.document.id);
               // BUG2 FIX: pass filename in meta so it gets persisted in history
               const pdfMeta = {
@@ -3678,6 +3768,7 @@ async function processInboundMessage(message, value) {
               if (reply) await dispatchAgentReply(from, reply);
             } catch (err) {
               console.error("[PDF] ❌", err.message);
+              if (!isLockTimeout(err)) await recordMediaFailure(from, { type: "document", message, caption: "O cliente enviou um PDF.", reason: err.message });
               const _pdfFallback = await recoverFromAgentError(from, err, {
                 reason: "midia_nao_interpretada", trigger: "pdf_failed",
                 replyText: "Recebi seu PDF 📎 Já passei para a equipe dar uma olhada 🤝",
@@ -4044,10 +4135,44 @@ async function receiveMessageDurably(message, value, name) {
   try {
     const r = await receiveInboundDurably(getRedis(), { id, from: message.from, name, message }, () => processInboundMessage(message, value), { retryDelaysMs: inboxInlineRetryDelays() });
     if (r.status === "duplicate") console.log(`[Inbox] ⏭ reentrega ignorada — já concluída ${String(id).slice(-10)}`);
+    if (r.status === "processed") await closeBurstInline(message.from);
     return r.status;
   } catch (err) {
     console.error(`[Inbox] ❌ recebimento não gravado (${String(id).slice(-10)}): ${err?.message}`);
     return "not_recorded";
+  }
+}
+
+/**
+ * A2: fecha o turno NESTA invocação (fora do lock), sem depender do cron de 1 min:
+ *   - gatilhos imediatos (pedido de humano, reclamação, urgência, ação do sistema): fecha na hora;
+ *   - PJ: espera o debounce curto (~3 s, renovado por novas mensagens) e fecha;
+ *   - PF com pausa longa: fica com o cron (comportamento anterior).
+ * Só a invocação da ÚLTIMA mensagem fecha (a geração do turno mudou para as anteriores). Mídia/mensagem ainda
+ * em processamento adia o fechamento. Qualquer falha aqui é inofensiva: o turno segue pendente para o cron.
+ */
+export async function closeBurstInline(phone) {
+  if (!isConversationalV2Enabled()) return;
+  try {
+    const redis = getRedis();
+    const first = await getBurstRecord(redis, phone);
+    if (!first) return;
+    const myGeneration = first.generation;
+    const startedAt = Date.now();
+    const maxInline = Number(process.env.AGENT_BURST_INLINE_MAX_MS ?? 25000);
+    while (Date.now() - startedAt < maxInline) {
+      const rec = await getBurstRecord(redis, phone);
+      if (!rec || rec.generation !== myGeneration) return; // chegou mensagem mais nova: a invocação dela fecha
+      const wait = rec.dueAt - Date.now();
+      if (wait > 0 && !rec.pj) return;                      // PF aguardando a pausa longa: cron
+      if (wait > 0) { await new Promise((r) => setTimeout(r, Math.min(wait + 20, 1000))); continue; }
+      const { closeBurstForPhone } = await import("./agent-burst-sweep.js");
+      const result = await closeBurstForPhone(redis, phone, Date.now());
+      if (result === "inbound_pending") { await new Promise((r) => setTimeout(r, 300)); continue; }
+      return;
+    }
+  } catch (err) {
+    console.error(`[Burst] ⚠️ fechamento imediato não concluído ${phoneRef(phone)} (o cron retoma): ${err.message}`);
   }
 }
 

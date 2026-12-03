@@ -216,8 +216,10 @@ describe("V2 pelo webhook — limites, falhas e fluxos preservados", () => {
     script(new Error("Your credit balance is too low"));
     const { calls } = await sendText(phone, "quero falar com um atendente agora", { msgId: "x1" });
     const s = await getSession(phone);
-    assert.equal(s.handoffReason, "erro_tecnico");
+    // A2: pedido explícito de humano não depende do modelo — encaminha pelo gatilho, com o texto aprovado.
+    assert.equal(s.handoffReason, "pedido_humano");
     assert.equal(texts(calls).length, 1);
+    assert.doesNotMatch(texts(calls)[0], /problema técnico|erro/i);
     const again = await sendText(phone, "alô?", { msgId: "x2" });
     assert.deepEqual(texts(again.calls), []);
     const [t] = await trace(phone);

@@ -52,7 +52,7 @@ import {
   loadPendingTurnMediaV2,
   processRecoveredInbound,
 } from "./webhook.js";
-import { listRecoverableInbound, resumeInbound } from "../lib/inbox.js";
+import { listRecoverableInbound, resumeInbound, listPendingForPhone } from "../lib/inbox.js";
 import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
 import { ownershipFingerprint, deriveAttendanceState, publicReplyAllowed } from "../lib/agent/v2/attendance.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
@@ -74,6 +74,10 @@ export const SWEEP_HEARTBEAT_KEY = "crm-health:lastSweep";
  * "processed" | "not_due" | "orphan" | "already_handled" | "discarded" |
  * "stale_to_human" | "retry" | "escalated" | "nothing_to_answer"
  */
+export async function closeBurstForPhone(redis, phone, now = Date.now()) {
+  return closeBurst(redis, phone, now);
+}
+
 async function closeBurst(redis, phone, now) {
   // ── Fase 1 (lock): validar e preparar ──────────────────────────────────────
   const plan = await withSessionLock(redis, phone, async () => {
@@ -83,6 +87,9 @@ async function closeBurst(redis, phone, now) {
       return { kind: "orphan" };
     }
     if (fresh.dueAt > now) return { kind: "not_due" }; // uma mensagem nova estendeu o turno
+    // A2: mensagem/mídia deste telefone ainda sendo processada (ex.: foto baixando/subindo ao R2): o agente não
+    // pode concluir que "nenhuma imagem chegou". Espera; um registro preso por >90 s deixa de bloquear.
+    if ((await listPendingForPhone(redis, phone, { now })).length) return { kind: "inbound_pending" };
 
     const session = await loadSession(phone);
     // V2: turno agrupado de conversa já encaminhada (aguardando a equipe) — vale
@@ -112,7 +119,7 @@ async function closeBurst(redis, phone, now) {
 
     if (isConversationalV2Enabled()) {
       // V2: o contexto é montado a partir desta mesma sessão, fora do lock (fase 2).
-      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session, postHandoff: postHandoffTurn };
+      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session, postHandoff: postHandoffTurn, events: fresh.events || [] };
     }
 
     const prep = await prepareAgentCall(phone, session, {});
@@ -195,11 +202,17 @@ async function closeBurst(redis, phone, now) {
 async function closeBurstV2(redis, phone, plan) {
   // Todas as fotos/PDFs do turno vão juntas com o texto (fora do lock, como a chamada ao modelo).
   const { mediaPayload, mediaReadable, mediaRefs } = await loadPendingTurnMediaV2(plan.session);
-  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs });
+  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs, events: plan.events || [] });
   // B1: decisão inválida/truncada (sem decisão completa) é tratada como falha TEMPORÁRIA: o turno continua
   // pendente e é refeito na próxima passada; só ao esgotar as tentativas cai no encaminhamento de segurança.
   const noDecision = !v2.skipped && !v2.decision;
-  if (v2.error || noDecision) {
+  // Pedido explícito de humano/reclamação/urgência: o encaminhamento não depende do modelo. Com a IA indisponível
+  // ou sem decisão válida, encaminha na hora pelo gatilho determinístico (texto aprovado) — sem "problema técnico".
+  if ((v2.error || noDecision) && !v2.skipped) {
+    const pendingText = pendingUserTurn(plan.session).text;
+    v2.forcedTrigger = deterministicHandoffTrigger(pendingText, { explicitHuman: detectExplicitHumanRequest(pendingText) });
+  }
+  if ((v2.error || noDecision) && !v2.forcedTrigger) {
     const attempts = await recordBurstAttempt(redis, phone);
     const why = v2.error ? v2.error.message : `decisão inválida (${v2.failure?.reason || "sem_ferramenta"})`;
     console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${why}`);
@@ -214,6 +227,8 @@ async function closeBurstV2(redis, phone, plan) {
       return { discarded: "already_handled" };
     }
     if (rec.generation !== plan.generation || session.history.length !== plan.histLen) return { discarded: "stale_result" };
+    // A2: chegou mensagem/mídia (ainda em processamento) durante a geração — o resultado é obsoleto.
+    if ((await listPendingForPhone(redis, phone)).length) return { discarded: "inbound_pending" };
     if (ownershipFingerprint(session) !== v2.startedFingerprint) {
       await clearBurst(redis, phone);
       return { discarded: "ownership_changed" };
