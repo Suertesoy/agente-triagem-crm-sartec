@@ -43,6 +43,13 @@ const _QUEUE_QTY     = /\d+\s*(?:unidades?|un\.?|pcs?|peças?|pecas?)/i;
 const _QUEUE_MEAS    = /\d+\s*[x×]\s*\d+|\d+\s*m\s*[x×]\s*\d+/i;
 const _QUEUE_NOCAD   = /ainda\s+não|ainda\s+nao|não\s+(?:tenho|temos)\s+cadastro|nao\s+(?:tenho|temos)\s+cadastro|só\s+orçamento|so\s+orcamento|sem\s+cadastro/i;
 
+// A fila não precisa do detalhe por arquivo/rastreio (só a conversa aberta): mantém contagens e listas curtas.
+function slimSchoolList(sl) {
+  if (!sl) return null;
+  const { byFile, extraction, ...rest } = sl;
+  return extraction ? { ...rest, extraction: { status: extraction.status, counts: extraction.counts } } : rest;
+}
+
 // ── Resumo combinando contexto escolar + itens transcritos (session.schoolList) ──
 function buildSchoolListOperationalText(session) {
   const sl = session.schoolList;
@@ -333,7 +340,7 @@ async function handler(req, res) {
         observacoes:    session.observacoes     || null,
         escola:            session.escola             || null,
         serie:             session.serie              || null,
-        schoolList:        session.schoolList         || null,
+        schoolList:        slimSchoolList(session.schoolList),
         activeAttendant:           session.activeAttendant           || null,
         activeAttendantAt:         session.activeAttendantAt         || null,
         lastTemplateType:           session.lastTemplateType           || null,

@@ -43,7 +43,7 @@ function script(...turns) {
   const queue = [...turns];
   const seen = [];
   anthropicSpy.setResponder(async (params) => {
-    if (!params.tools) return anthropicSpy.textResponse("{}");
+    if (!params.tools || params.tools[0]?.name === "registrar_lista") return anthropicSpy.textResponse("{}");
     seen.push(params);
     return toolResponse(queue.length > 1 ? queue.shift() : queue[0]);
   });

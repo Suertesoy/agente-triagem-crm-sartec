@@ -207,8 +207,8 @@ async function closeBurst(redis, phone, now) {
  */
 async function closeBurstV2(redis, phone, plan) {
   // Todas as fotos/PDFs do turno vão juntas com o texto (fora do lock, como a chamada ao modelo).
-  const { mediaPayload, mediaReadable, mediaRefs } = await loadPendingTurnMediaV2(plan.session);
-  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs, events: plan.events || [] });
+  const { mediaPayload, mediaReadable, mediaRefs, extractionFiles, extractionRefs, mediaOverflow } = await loadPendingTurnMediaV2(plan.session);
+  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs, extractionFiles, extractionRefs, mediaOverflow, events: plan.events || [] });
   // B1: decisão inválida/truncada (sem decisão completa) é tratada como falha TEMPORÁRIA: o turno continua
   // pendente e é refeito na próxima passada; só ao esgotar as tentativas cai no encaminhamento de segurança.
   const noDecision = !v2.skipped && !v2.decision;

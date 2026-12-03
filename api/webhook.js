@@ -50,6 +50,9 @@ import { PROMPT_VERSION as V2_PROMPT_VERSION } from "../lib/agent/v2/prompt.js";
 import { cycleClientTexts, pendingClientMessages } from "../lib/agent/v2/context.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
 import { mergeItems, cycleItems, formatItem } from "../lib/agent/briefing.js";
+import { extractSchoolLists, getListModel } from "../lib/school-list/extraction.js";
+import { buildListApplication } from "../lib/school-list/apply.js";
+import { LIST_LIMITS } from "../lib/school-list/extraction.js";
 import { EXCEPTIONS_SETTING_KEY } from "../lib/agent/calendar/store-hours.js";
 
 // ============================================================
@@ -1192,6 +1195,7 @@ function pendingUserTurn(session) {
 // Acima disso, nada é anexado e a conversa vai para a equipe com o conjunto completo.
 const TURN_MEDIA_MAX_FILES = 5;
 const TURN_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const TURN_EXTRACT_MAX_BYTES = 40 * 1024 * 1024; // total lido pela extração em lotes (a função tem memória de sobra)
 
 /**
  * Turno agrupado (sweep): TODAS as fotos/PDFs do turno pendente, na ordem, para a
@@ -1203,28 +1207,44 @@ const TURN_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 async function loadPendingTurnMediaV2(session) {
   const files = pendingClientMessages(session).filter((x) => x.mediaType === "image" || x.mediaType === "document");
   const mediaRefs = files.map((m) => ({ createdAt: m.createdAt, metaMessageId: m.metaMessageId || null }));
-  if (!files.length) return { mediaPayload: null, mediaReadable: null, mediaRefs };
-  if (files.length > TURN_MEDIA_MAX_FILES) {
-    console.log(`[BurstSweep] 📎 ${files.length} arquivos no turno (limite ${TURN_MEDIA_MAX_FILES}) — encaminha sem anexar`);
-    return { mediaPayload: null, mediaReadable: false, mediaRefs };
-  }
-  const out = [];
-  let bytes = 0;
-  try {
-    for (const m of files) {
+  if (!files.length) return { mediaPayload: null, mediaReadable: null, mediaRefs, extractionFiles: [] };
+  // Todos os arquivos permanecem na conversa (histórico/R2). Aqui só se decide o que LER agora:
+  //   - decisão da conversa: os primeiros TURN_MEDIA_MAX_FILES (≤ TURN_MEDIA_MAX_BYTES), na ordem de chegada;
+  //   - extração da lista: TODOS, em lotes ordenados (até LIST_LIMITS.maxTotalFiles; o excedente fica sinalizado);
+  //   - arquivo que não puder ser lido NÃO derruba os demais.
+  const loaded = [];
+  let failed = 0;
+  let extractBytes = 0;
+  for (const [srcIdx, m] of files.slice(0, LIST_LIMITS.maxTotalFiles).entries()) {
+    try {
       const mimeType = m.mediaMimeType || (m.mediaType === "document" ? "application/pdf" : "image/jpeg");
       let base64 = m.mediaData || null;
       if (!base64 && m.mediaStorageKey) base64 = Buffer.from(await downloadStoredMedia(m.mediaStorageKey)).toString("base64");
       if (!base64) throw new Error("arquivo sem conteúdo armazenado");
-      bytes += Math.floor(base64.length * 3 / 4);
-      if (bytes > TURN_MEDIA_MAX_BYTES) throw new Error(`arquivos acima de ${TURN_MEDIA_MAX_BYTES} bytes`);
-      out.push({ mimeType, base64 });
+      const bytes = Math.floor(base64.length * 3 / 4);
+      if (extractBytes + bytes > TURN_EXTRACT_MAX_BYTES) throw new Error(`arquivos acima de ${TURN_EXTRACT_MAX_BYTES} bytes no total`);
+      extractBytes += bytes;
+      loaded.push({ mimeType, base64, bytes, src: srcIdx });
+    } catch (e) {
+      failed++;
+      console.error(`[BurstSweep] ⚠️ arquivo do turno não lido (${e.message}) — segue na conversa`);
     }
-  } catch (e) {
-    console.error(`[BurstSweep] ⚠️ mídia do turno não anexada: ${e.message}`);
-    return { mediaPayload: null, mediaReadable: false, mediaRefs };
   }
-  return { mediaPayload: out.length === 1 ? out[0] : out, mediaReadable: true, mediaRefs };
+  if (!loaded.length) return { mediaPayload: null, mediaReadable: false, mediaRefs, extractionFiles: [] };
+  const attach = [];
+  let attachBytes = 0;
+  for (const f of loaded) {
+    if (attach.length >= TURN_MEDIA_MAX_FILES || attachBytes + f.bytes > TURN_MEDIA_MAX_BYTES) break;
+    attach.push({ mimeType: f.mimeType, base64: f.base64 });
+    attachBytes += f.bytes;
+  }
+  if (files.length > attach.length) console.log(`[BurstSweep] 📎 ${files.length} arquivos no turno — decisão lê ${attach.length}; extração em lotes (${Math.min(files.length, LIST_LIMITS.maxTotalFiles)})`);
+  return {
+    mediaPayload: attach.length === 1 ? attach[0] : attach, mediaReadable: true, mediaRefs,
+    extractionFiles: loaded.map((f) => ({ mimeType: f.mimeType, base64: f.base64 })),
+    extractionRefs: loaded.map((f) => mediaRefs[f.src]),
+    mediaOverflow: Math.max(0, files.length - attach.length), mediaUnread: failed,
+  };
 }
 
 /**
@@ -1850,7 +1870,7 @@ async function extractSchoolListData({ userText, mediaPayload, previousSchoolLis
     max_tokens: 1200,
     system:     "Você extrai dados estruturados de listas escolares para uso interno de CRM. Responda apenas com JSON válido, sem texto fora do JSON, sem blocos de código markdown.",
     messages:   [{ role: "user", content }],
-  }, { timeout: Math.max(5_000, Math.min(30_000, remainingMs() - 2_000)), maxRetries: remainingMs() > 30_000 ? 1 : 0 });
+  });
 
   const raw = response.content[0]?.type === "text" ? response.content[0].text : "";
   let cleaned = raw.trim();
@@ -1897,9 +1917,19 @@ function mergeSchoolListData(prev, incoming) {
                    ? [prev.notes, incoming.notes].filter(Boolean).join(" | ").substring(0, 600)
                    : (prev.notes || incoming.notes || null),
     source:      incoming.source || prev.source || "unknown",
-    confidence:  newConf >= prevConf ? incoming.confidence : prev.confidence,
+    confidence:  incoming.extraction ? incoming.confidence : (newConf >= prevConf ? incoming.confidence : prev.confidence),
     rawText:     incoming.rawText || prev.rawText || null,
     updatedAt:   new Date().toISOString(),
+    // B2: campos da extração por arquivo (a lista agregada já considera todos os arquivos do ciclo)
+    ...(incoming.extraction ? {
+      excludedItems: incoming.excludedItems || [], pendingConfirmation: incoming.pendingConfirmation || [],
+      byFile: incoming.byFile || {}, extraction: incoming.extraction,
+    } : {
+      ...(prev.excludedItems ? { excludedItems: prev.excludedItems } : {}),
+      ...(prev.pendingConfirmation ? { pendingConfirmation: prev.pendingConfirmation } : {}),
+      ...(prev.byFile ? { byFile: prev.byFile } : {}),
+      ...(prev.extraction ? { extraction: prev.extraction } : {}),
+    }),
   };
 }
 
@@ -2674,6 +2704,15 @@ async function requestAgentDecision(messages) {
 async function computeSchoolListExtraction(session, { effectiveText = "", mediaPayload = null } = {}) {
   if (!looksLikeSchoolListContext(effectiveText, mediaPayload, session)) return null;
   try {
+    // B2: arquivos (uma ou várias imagens/PDFs) → extração separada da decisão, com itens riscados, continuação
+    // e validação. Texto livre sem arquivo segue pelo extrator anterior.
+    let files = Array.isArray(mediaPayload) ? mediaPayload : (mediaPayload ? [mediaPayload] : []);
+    // Lista enviada só por TEXTO: mesmo extrator (leitura fiel, continuação ancorada, validação) — o texto é a "página".
+    if (!files.length && String(effectiveText || "").trim().split(/\n/).filter((l) => l.trim()).length >= 3) files = [{ text: effectiveText }];
+    if (files.length) {
+      const extraction = await extractSchoolLists({ client: anthropic, model: getListModel(), files, userText: files[0]?.text !== undefined ? "" : effectiveText, previousSchoolList: session.schoolList || null });
+      return { extraction };
+    }
     const incoming = await extractSchoolListData({
       userText:           effectiveText,
       mediaPayload,
@@ -2685,8 +2724,37 @@ async function computeSchoolListExtraction(session, { effectiveText = "", mediaP
   }
 }
 
-function applySchoolListExtraction(phone, session, result, { effectiveText = "", mediaPayload = null } = {}) {
+// B2: grava no briefing os itens da lista (ativos / cancelados por estarem riscados) e as pendências de confirmação.
+function applyListToBriefing(session, b, now = new Date()) {
+  const prev = session.briefing && (session.briefing.cycleId || null) === (session.cycleId || null) ? session.briefing : null;
+  const itens = mergeItems(cycleItems(session), b.itens || []);
+  const uniq = (arr) => arr.filter((x, i) => x && arr.indexOf(x) === i);
+  session.briefing = {
+    pedidoAtual: prev?.pedidoAtual || "",
+    informacoes: uniq([...(prev?.informacoes || []), ...(b.informacoes || [])]).slice(0, 10),
+    pendencias: uniq([...(prev?.pendencias || []), ...(b.pendencias || [])]).slice(0, 8),
+    itens,
+    cycleId: session.cycleId || null,
+    updatedAt: now.toISOString(),
+    source: prev?.source || "agent_v2",
+    ...(prev?.model ? { model: prev.model } : {}),
+  };
+  const active = itens.filter((i) => i.situacao !== "cancelado").map((i) => formatItem(i));
+  if (itens.length) session.agentItems = active.slice(0, 12);
+}
+
+function applySchoolListExtraction(phone, session, result, { effectiveText = "", mediaPayload = null, fileIds = [] } = {}) {
   if (!result) return false;
+  if (result.extraction && result.extraction.status !== "falhou") {
+    if (result.extraction.status === "sem_arquivos") return false;
+    const app = buildListApplication(result.extraction, { effectiveText, fileIds, prevSchoolList: session.schoolList || null, now: new Date() });
+    session.schoolList = mergeSchoolListData(session.schoolList || null, app.schoolList);
+    syncSchoolListToSessionFields(session);
+    applyListToBriefing(session, app.briefing);
+    console.log(`[SchoolList] ✅ ${phoneRef(phone)} status=${app.summary.status} arquivos=${app.summary.files} ativos=${app.summary.ativos} excluidos=${app.summary.excluidos} confirmar=${app.summary.aConfirmar} US$${(result.extraction.cost || 0).toFixed(4)}`);
+    return true;
+  }
+  if (result.extraction) result = { error: `extração falhou (${(result.extraction.issues || []).join(",") || "sem detalhe"})` };
   if (result.incoming) {
     session.schoolList = mergeSchoolListData(session.schoolList || null, result.incoming);
     syncSchoolListToSessionFields(session);
@@ -2948,7 +3016,7 @@ async function refreshBriefingSilentV2(phone, session, { now = new Date(), clien
 }
 
 /** Passo 1 (pode rodar fora do lock): contexto + modelo. events = ações do sistema já executadas neste turno. */
-async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, mediaRefs = null, now = new Date(), client = anthropic } = {}) {
+async function planConversationalTurnV2(phone, session, { events = [], mediaPayload = null, mediaReadable = null, mediaRefs = null, extractionFiles = null, extractionRefs = null, mediaOverflow = 0, now = new Date(), client = anthropic } = {}) {
   const attendance = deriveAttendanceState(session, now);
   let contact = null;
   try { const raw = await getRedis().get(`sartec:contact:${phone}`); contact = raw ? JSON.parse(raw) : null; } catch { /* sem contato */ }
@@ -2957,7 +3025,7 @@ async function planConversationalTurnV2(phone, session, { events = [], mediaPayl
   const model = getV2Model();
   const effort = getV2Effort();
   const base = {
-    attendance, model, effort, events, mediaReadable, mediaPayload, mediaRefs, startedFingerprint: ownershipFingerprint(session),
+    attendance, model, effort, events, mediaReadable, mediaPayload, mediaRefs, mediaOverflow, startedFingerprint: ownershipFingerprint(session),
     // Diagnóstico/simulador: o estado exato que o modelo viu (permite repetir o turno com outro modelo).
     sessionSnapshot: traceContextEnabled() ? structuredClone(session) : undefined,
   };
@@ -2970,9 +3038,11 @@ async function planConversationalTurnV2(phone, session, { events = [], mediaPayl
       // A2: tudo o que usa IA acontece AQUI (fora do lock): política, resposta verificada e extração da lista.
       // A aplicação sob o lock só grava o resultado (e descarta tudo se o turno ficou obsoleto).
       plan.policy = applyPolicy({ decision: out.decision, session, attendance, pendingText: out.context.pendingText, now, mediaReadable });
-      const _schoolMedia = Array.isArray(mediaPayload) ? null : (mediaPayload || null);
-      plan.schoolExtraction = await computeSchoolListExtraction(session, { effectiveText: out.context.pendingText, mediaPayload: _schoolMedia });
-      plan.schoolArgs = { effectiveText: out.context.pendingText, mediaPayload: _schoolMedia };
+      // A extração lê TODOS os arquivos do turno (em lotes), não só os que a decisão recebeu.
+      const _extractFiles = Array.isArray(extractionFiles) && extractionFiles.length ? extractionFiles : mediaPayload;
+      const _schoolFileIds = (Array.isArray(extractionRefs) && extractionRefs.length ? extractionRefs : (Array.isArray(mediaRefs) ? mediaRefs : [])).map((r) => r?.metaMessageId || null);
+      plan.schoolExtraction = await computeSchoolListExtraction(session, { effectiveText: out.context.pendingText, mediaPayload: _extractFiles });
+      plan.schoolArgs = { effectiveText: out.context.pendingText, mediaPayload: _extractFiles, fileIds: _schoolFileIds.length ? _schoolFileIds : [`texto:${(pendingClientMessages(session)[0]?.metaMessageId) || "turno"}`] };
       plan.fin = await finalizeReply({
         client, model, effort, context: out.context, decision: out.decision, policy: plan.policy,
         handoffExecuted: plan.policy.action.type === "handoff", alreadyHandedOff: Boolean(session.handoffDone),
@@ -3086,6 +3156,14 @@ async function applyConversationalTurnV2(phone, session, plan, { now = new Date(
     for (const ref of plan.mediaRefs) {
       const m = session.history.find((h) => h.role === "user" && h.createdAt === ref.createdAt &&
         (h.metaMessageId || null) === ref.metaMessageId);
+      if (m) m.agentMediaUnread = true;
+    }
+  }
+  // Arquivos além dos que a decisão recebeu: se a extração de lista não os leu, ficam marcados como não lidos
+  // (continuam na conversa; o briefing avisa a equipe).
+  if (mediaReadable !== false && plan.mediaOverflow > 0 && !plan.schoolExtraction?.extraction && Array.isArray(plan.mediaRefs)) {
+    for (const ref of plan.mediaRefs.slice(-plan.mediaOverflow)) {
+      const m = session.history.find((h) => h.role === "user" && h.createdAt === ref.createdAt && (h.metaMessageId || null) === ref.metaMessageId);
       if (m) m.agentMediaUnread = true;
     }
   }

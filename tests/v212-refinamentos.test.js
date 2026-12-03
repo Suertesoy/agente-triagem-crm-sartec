@@ -5,7 +5,7 @@ import { STATIC_SYSTEM_PROMPT, PROMPT_VERSION } from "../lib/agent/v2/prompt.js"
 
 describe("abertura da conversa (prompt V2)", () => {
   test("versão do prompt registrada", () => {
-    assert.equal(PROMPT_VERSION, "v2.1.2");
+    assert.equal(PROMPT_VERSION, "v2.1.3");
   });
 
   test("abertura curta, sem enumerar possibilidades, sem repetir a pergunta quando o pedido já veio", () => {
@@ -74,7 +74,7 @@ function script(...turns) {
   const queue = [...turns];
   const seen = [];
   anthropicSpy.setResponder(async (params) => {
-    if (!params.tools) return anthropicSpy.textResponse("{}");
+    if (!params.tools || params.tools[0]?.name === "registrar_lista") return anthropicSpy.textResponse("{}");
     seen.push(params);
     const next = queue.length > 1 ? queue.shift() : queue[0];
     return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: completeTurn(next) }], usage: { input_tokens: 10, output_tokens: 10 }, stop_reason: "tool_use" };
@@ -339,7 +339,7 @@ describe("agrupamento (burst)", () => {
     let injected = false;
     const seen = [];
     anthropicSpy.setResponder(async (params) => {
-      if (!params.tools) return anthropicSpy.textResponse("{}");
+      if (!params.tools || params.tools[0]?.name === "registrar_lista") return anthropicSpy.textResponse("{}");
       seen.push(params);
       if (!injected) { injected = true; await sendText(phone, "ah, e também uma mochila", { msgId: "g2" }); }
       return { content: [{ type: "tool_use", id: "t", name: TURN_TOOL_NAME, input: completeTurn(turn({ resposta: `resposta ${seen.length}` })) }], usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "tool_use" };
@@ -526,7 +526,7 @@ describe("vários arquivos no mesmo turno", () => {
     assert.deepEqual(mediaBlocks(seen[0]), ["document", "document"]);
   });
 
-  test("arquivos demais: nada anexado, encaminha à equipe, nenhum arquivo perdido; o briefing aponta que não foram lidos", async () => {
+  test("arquivos demais (>5): a decisão lê as 5 primeiras, nenhum arquivo se perde na conversa e o briefing aponta o que não foi lido", async () => {
     const phone = "+5512970000003";
     const seen = script(turn({ intencao: "orcamento_lista", acao: "encaminhar_humano", motivo: "orcamento_lista", resposta: "Recebi seus arquivos, vou passar para a equipe conferir." }));
     await sendText(phone, "segue a lista em várias fotos", { msgId: "mx0" });
@@ -535,12 +535,12 @@ describe("vários arquivos no mesmo turno", () => {
     const sw = await callBurstSweep();
     assert.equal(sentBodies(sw.calls).length, 1);
     assert.equal(seen.length, 1, "uma chamada só, sem uma por arquivo");
-    assert.deepEqual(mediaBlocks(seen[0]), []);
-    assert.match(lastUserBlock(seen[0]), /Arquivos deste turno: 6 — NÃO puderam ser lidos/);
+    assert.deepEqual(mediaBlocks(seen[0]), ["image", "image", "image", "image", "image"], "primeiras 5 na ordem de chegada");
+    assert.match(lastUserBlock(seen[0]), /Arquivos deste turno: 6; anexados abaixo: 5/);
     const s = await getSession(phone);
     assert.equal(s.handoffDone, true);
     assert.equal(s.history.filter((m) => m.mediaType === "image").length, 6);
-    assert.match(buildBriefingView(s).informacoes[0], /6 imagens — conferir no histórico; 6 não foram lidos pelo assistente/);
+    assert.match(buildBriefingView(s).informacoes[0], /6 imagens — conferir no histórico; 1 não foi lido pelo assistente|6 imagens — conferir no histórico; 1 não foram lidos pelo assistente/);
   });
 });
 
