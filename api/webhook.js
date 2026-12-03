@@ -16,6 +16,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { uploadMedia, getMediaUrl, downloadMedia as downloadStoredMedia } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
 import { receiveInboundDurably, DeferredProcessingError, isLockTimeout } from "../lib/inbox.js";
+import { runWithDeadline, INVOCATION_BUDGET_MS, remainingMs } from "../lib/deadline.js";
 import { scheduleBurst, clearBurst, extendBurstForIncomingMedia, getBurstRecord } from "../lib/agent-burst.js";
 import { panelOf } from "../lib/panel.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
@@ -1849,7 +1850,7 @@ async function extractSchoolListData({ userText, mediaPayload, previousSchoolLis
     max_tokens: 1200,
     system:     "Você extrai dados estruturados de listas escolares para uso interno de CRM. Responda apenas com JSON válido, sem texto fora do JSON, sem blocos de código markdown.",
     messages:   [{ role: "user", content }],
-  });
+  }, { timeout: Math.max(5_000, Math.min(30_000, remainingMs() - 2_000)), maxRetries: remainingMs() > 30_000 ? 1 : 0 });
 
   const raw = response.content[0]?.type === "text" ? response.content[0].text : "";
   let cleaned = raw.trim();
@@ -3228,7 +3229,12 @@ export const config = {
   api: { bodyParser: false },
 };
 
-export default async function handler(req, res) {
+// Um prazo único por invocação (maxDuration 60 s): debounce, modelo, retries e extração consultam o mesmo relógio.
+export default function handler(req, res) {
+  return runWithDeadline(INVOCATION_BUDGET_MS, () => handleWebhookRequest(req, res));
+}
+
+async function handleWebhookRequest(req, res) {
   // O antigo reset remoto (GET ?reset=<verify token>) foi REMOVIDO: apagava
   // sessões do Redis protegido só pelo token de verificação da Meta. Um
   // procedimento administrativo autenticado ficará fora desta rota.
@@ -3480,9 +3486,33 @@ function handleVerification(req, res) {
   return res.status(403).json({ error: "Forbidden" });
 }
 
+/**
+ * A mensagem do cliente já foi RESPONDIDA? A resposta é gravada no histórico ANTES do envio à Meta; se houver
+ * resposta (assistente) depois da mensagem com este wamid, uma retomada/reentrega NÃO pode gerar outra:
+ * a queda entre o envio e a conclusão do recebimento não duplica a resposta (política: no máximo uma vez).
+ */
+async function inboundAlreadyAnswered(message) {
+  try {
+    const raw = await getRedis().get(`sartec:${message.from}`);
+    if (!raw) return false;
+    const history = JSON.parse(raw).history || [];
+    const idx = history.findIndex((m) => m.role === "user" && m.metaMessageId === message.id);
+    if (idx < 0) return false;
+    return history.slice(idx + 1).some((m) => m.role === "assistant");
+  } catch { return false; }
+}
+
 // Processa UMA mensagem recebida (texto, mídia, botão, reação…). Idempotente: o registro durável de
 // recebimento (lib/inbox.js) pode chamá-la de novo depois de uma interrupção.
 async function processInboundMessage(message, value) {
+  if (message?.id && await inboundAlreadyAnswered(message)) {
+    console.log(`[Inbox] ⏭ já respondida — retomada sem novo efeito ${String(message.id).slice(-10)}`);
+    return;
+  }
+  return processInboundMessageBody(message, value);
+}
+
+async function processInboundMessageBody(message, value) {
           const from = message.from;
           const type = message.type;
           const name = value.contacts?.find((c) => c.wa_id === from)?.profile?.name ?? "—";
@@ -4119,6 +4149,10 @@ async function processInboundMessage(message, value) {
           console.log(`[Msg] Tipo ignorado: ${type}`);
 }
 
+// Caminhos que AINDA chamam a IA sob o lock da sessão (legado e briefing silencioso): avisa no log para ninguém os ligar sem querer.
+if (!isConversationalV2Enabled()) console.warn("[Config] ⚠️ AGENT_CONVERSATIONAL_V2 desligada: o caminho legado chama a IA sob o lock da sessão");
+if (process.env.AGENT_V2_SILENT_BRIEFING === "true") console.warn("[Config] ⚠️ AGENT_V2_SILENT_BRIEFING ligada: o briefing silencioso chama a IA sob o lock da sessão");
+
 // A1: recebimento durável — grava o payload ANTES de processar e de confirmar à Meta; processa com posse
 // própria; reentregas só são descartadas depois da conclusão registrada (lib/inbox.js).
 // → "not_recorded" quando nada pôde ser gravado (o webhook responde erro e a Meta reentrega).
@@ -4165,6 +4199,7 @@ export async function closeBurstInline(phone) {
       if (!rec || rec.generation !== myGeneration) return; // chegou mensagem mais nova: a invocação dela fecha
       const wait = rec.dueAt - Date.now();
       if (wait > 0 && !rec.pj) return;                      // PF aguardando a pausa longa: cron
+      if (remainingMs() < 20_000) return;                   // sem tempo para modelo + envio nesta invocação: o cron fecha
       if (wait > 0) { await new Promise((r) => setTimeout(r, Math.min(wait + 20, 1000))); continue; }
       const { closeBurstForPhone } = await import("./agent-burst-sweep.js");
       const result = await closeBurstForPhone(redis, phone, Date.now());

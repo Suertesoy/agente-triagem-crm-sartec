@@ -23,6 +23,9 @@
       "includeFiles": "node_modules/ffmpeg-static/**",
       "maxDuration": 20
     },
+    "api/inbox.js": {
+      "maxDuration": 60
+    },
     "api/agent-burst-sweep.js": {
       "maxDuration": 60
     },

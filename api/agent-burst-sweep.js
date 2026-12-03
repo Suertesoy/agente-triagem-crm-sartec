@@ -53,10 +53,11 @@ import {
   processRecoveredInbound,
 } from "./webhook.js";
 import { listRecoverableInbound, resumeInbound, listPendingForPhone } from "../lib/inbox.js";
+import { runWithDeadline, INVOCATION_BUDGET_MS } from "../lib/deadline.js";
 import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
 import { ownershipFingerprint, deriveAttendanceState, publicReplyAllowed } from "../lib/agent/v2/attendance.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
-import { cycleClientTexts } from "../lib/agent/v2/context.js";
+import { cycleClientTexts, pendingClientMessages } from "../lib/agent/v2/context.js";
 
 // Turno que ficou pendente além disso (cron parado) não recebe resposta tardia
 // com contexto velho: vai direto para a fila humana.
@@ -117,6 +118,11 @@ async function closeBurst(redis, phone, now) {
       return { kind: "stale_to_human" };
     }
 
+    // Nada pendente do cliente (já respondido, ex.: retomada/reentrega): não gera outra resposta.
+    if (isConversationalV2Enabled() && !pendingClientMessages(session).length) {
+      await clearBurst(redis, phone);
+      return { kind: "nothing_to_answer" };
+    }
     if (isConversationalV2Enabled()) {
       // V2: o contexto é montado a partir desta mesma sessão, fora do lock (fase 2).
       return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session, postHandoff: postHandoffTurn, events: fresh.events || [] };
@@ -398,7 +404,12 @@ async function runPass(redis) {
   return { pending: phones.length, ...counts, errors, triageMarked };
 }
 
-export default async function handler(req, res) {
+// O prazo cobre as DUAS passadas (t=0 e t=30 s): a segunda não começa turnos que não cabem nos 60 s da função.
+export default function handler(req, res) {
+  return runWithDeadline(INVOCATION_BUDGET_MS, () => sweepHandler(req, res));
+}
+
+async function sweepHandler(req, res) {
   if (req.method !== "GET" && req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }

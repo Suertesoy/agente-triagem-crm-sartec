@@ -1269,6 +1269,17 @@
     .ps-consent-note { width:100%; box-sizing:border-box; min-height:54px; margin:6px 0; border:1px solid var(--border); border-radius:8px; padding:7px 9px; font:inherit; font-size:.78rem; resize:vertical; }
     .ps-consent-confirm { display:flex; gap:8px; align-items:flex-start; font-size:.78rem; color:var(--text-primary); }
     .ps-dismiss-list label { display:flex; gap:8px; align-items:flex-start; font-size:.8rem; color:var(--text-primary); cursor:pointer; }
+    /* Pendência de PROCESSAMENTO de mensagem recebida (não é falha de entrega de template) */
+    #inbox-alert-banner {
+      position: fixed; left: 50%; top: 10px; transform: translateX(-50%);
+      z-index: 2147482100; max-width: min(94vw, 640px);
+      background: #92400e; color: #fff; font-size: .8rem; font-weight: 600;
+      padding: 8px 12px; border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.35); line-height: 1.35;
+    }
+    #inbox-alert-banner button { background: rgba(255,255,255,.18); color: #fff; border: 1px solid rgba(255,255,255,.45); border-radius: 6px; padding: 1px 7px; margin: 2px 3px 0 0; font: inherit; cursor: pointer; }
+    .inbox-pending-strip { margin: 6px 10px; padding: 8px 10px; background: #fff7ed; border: 1px solid #fdba74; border-radius: 8px; font-size: .8rem; color: #9a3412; }
+    .inbox-pending-strip .ip-item { margin-top: 4px; padding-top: 4px; border-top: 1px dashed #fdba74; word-break: break-word; }
+    .inbox-pending-strip button { margin-left: 8px; font-size: .75rem; padding: 1px 8px; border-radius: 6px; border: 1px solid #9a3412; background: #fff; color: #9a3412; cursor: pointer; }
     #sweep-health-banner {
       position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
       z-index: 2147482000; max-width: min(92vw, 560px);
@@ -7918,6 +7929,47 @@ function clearPendingMove(phone, moveId) {
 
 // O fechamento automático das respostas do assistente roda por um cron. Se ele parar, ninguém
 // responde às triagens em andamento — antes ficou 47 dias parado sem aviso.
+// Mensagens RECEBIDAS que ainda não foram incorporadas ao atendimento (esgotaram as tentativas ou estão atrasadas).
+function showInboxAlerts(alerts) {
+  let el = document.getElementById("inbox-alert-banner");
+  if (!Array.isArray(alerts) || !alerts.length) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "inbox-alert-banner";
+    el.setAttribute("role", "alert");
+    document.body.appendChild(el);
+  }
+  el.style.display = openModalPhone ? "none" : ""; // com a conversa aberta, a faixa dentro dela já avisa (e o banner cobriria o cabeçalho no celular)
+  const total = alerts.reduce((n, a) => n + (a.total || 0), 0);
+  el.innerHTML = `⚠ ${total} ${total === 1 ? "mensagem recebida ainda não foi incorporada" : "mensagens recebidas ainda não foram incorporadas"} ao atendimento. Abra a conversa para ver o conteúdo:<br>` +
+    alerts.slice(0, 4).map((a) => `<button type="button" data-inbox-phone="${esc(a.phone)}">${esc(a.nome || a.phone)} (${a.total})</button>`).join("") +
+    (alerts.length > 4 ? ` +${alerts.length - 4}` : "");
+  el.querySelectorAll("[data-inbox-phone]").forEach((b) => b.addEventListener("click", () => openChat(b.dataset.inboxPhone)));
+}
+
+// Dentro da conversa: o que chegou e ainda não entrou no histórico, com o conteúdo e a ação de reprocessar.
+function renderInboxPending(data) {
+  const host = document.getElementById("modal-messages");
+  if (!host || !host.parentNode) return;
+  let el = document.getElementById("modal-inbox-pending");
+  const list = Array.isArray(data?.inboxPending) ? data.inboxPending : [];
+  const _banner = document.getElementById("inbox-alert-banner"); if (_banner) _banner.style.display = "none";
+  if (!list.length) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement("div"); el.id = "modal-inbox-pending"; el.className = "inbox-pending-strip"; host.parentNode.insertBefore(el, host); }
+  el.innerHTML = `<strong>⚠ ${list.length === 1 ? "1 mensagem do cliente ainda não foi incorporada" : `${list.length} mensagens do cliente ainda não foram incorporadas`} a esta conversa.</strong> O conteúdo está abaixo para você não perdê-lo.` +
+    list.map((m) => {
+      const c = m.conteudo || {};
+      const body = c.kind === "texto" ? esc(c.texto || "") : esc(`[${c.kind}]${c.legenda ? " " + c.legenda : ""}${c.arquivo ? " — " + c.arquivo : ""}`);
+      return `<div class="ip-item">${body}<br><small>${esc(m.estado === "esgotada" ? "tentativas esgotadas" : "em nova tentativa")} · ${esc(new Date(m.receivedAt).toLocaleString("pt-BR"))}</small>` +
+        (m.estado === "esgotada" ? `<button type="button" data-inbox-retry="${esc(m.id)}">Reprocessar</button>` : "") + `</div>`;
+    }).join("");
+  el.querySelectorAll("[data-inbox-retry]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await fetch("/api/inbox", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "retry", id: b.dataset.inboxRetry }) }); } catch {}
+    refreshModal();
+  }));
+}
+
 function showSweepHealth(h) {
   let el = document.getElementById("sweep-health-banner");
   if (!h || h.stale !== true) { if (el) el.remove(); return; }
@@ -7963,6 +8015,7 @@ async function loadQueue() {
     if (data.postSaleConfig) _postSaleConfig = data.postSaleConfig;
     Object.assign(_colOrder, data.pipelineOrder || {});
     showSweepHealth(data.sweepHealth);
+    showInboxAlerts(data.inboxAlerts);
     reapplyPendingCardMoves();
     // detectNewCards ANTES de renderPipeline para que _newlyArrivedPhones
     // esteja populado quando processCardNewMsg inicializar o badge dos cards novos
@@ -9624,6 +9677,7 @@ async function refreshModal() {
       updateWindowUI("modal", data);
       renderActiveAttendantNotice("modal", data);
       renderBriefing(data); // briefing pode mudar sem mensagem nova (turno silencioso da IA)
+      renderInboxPending(data);
       // Atualiza status de entrega nas bolhas existentes sem re-renderizar
       updateInPlaceDeliveryStatuses(document.getElementById("modal-messages"), data.history);
       adjustModalPolling(data);

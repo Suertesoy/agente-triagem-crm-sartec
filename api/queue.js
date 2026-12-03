@@ -10,6 +10,7 @@
 // uma mensagem que chegasse entre a leitura e a escrita.)
 // ============================================================
 
+import { listInboxAlerts } from "../lib/inbox.js";
 import Redis from "ioredis";
 import { withAuth } from "../lib/auth/guard.js";
 import { HANDOFF_REASON_LABELS } from "../lib/agent/handoff.js";
@@ -360,7 +361,10 @@ async function handler(req, res) {
       if (rawOrder) pipelineOrder = JSON.parse(rawOrder);
     } catch {}
 
-    return res.status(200).json({ conversations, pipelineOrder, postSaleConfig, sweepHealth: await readSweepHealth(redis, now) });
+    // Pendências de PROCESSAMENTO de mensagens recebidas (A1) — separado de falha de entrega de template.
+    let inboxAlerts = [];
+    try { inboxAlerts = await listInboxAlerts(redis, { now }); } catch { /* sem o aviso, o resto da fila segue */ }
+    return res.status(200).json({ conversations, pipelineOrder, postSaleConfig, sweepHealth: await readSweepHealth(redis, now), inboxAlerts });
   } catch (err) {
     console.error("[queue] ❌", err.message);
     return res.status(500).json({ error: "Erro ao carregar fila", detail: err.message });
