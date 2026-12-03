@@ -186,6 +186,26 @@ export default class FakeRedis {
       await this.hset(keys[2], argv[2], argv[1]);
       return attempts;
     }
+    if (script.includes("inbox:record-v1")) {
+      if (await this.get(keys[1])) return "done";
+      if (await this.set(keys[0], argv[0], "NX", "EX", argv[1])) {
+        await this.sadd(keys[2], argv[2]);
+        if (argv[3] !== "") { await this.sadd(keys[3], argv[2]); await this.sadd(keys[4], argv[3]); }
+        return "new";
+      }
+      return "pending";
+    }
+    if (script.includes("inbox:complete-v1")) {
+      await this.set(keys[1], "1", "EX", argv[1]);
+      await this.del(keys[0]);
+      await this.srem(keys[2], argv[0]);
+      if (argv[2] !== "") {
+        await this.srem(keys[3], argv[0]);
+        if ((await this.scard(keys[3])) === 0) await this.srem(keys[5], argv[2]);
+      }
+      if ((await this.get(keys[4])) === argv[3]) await this.del(keys[4]);
+      return 1;
+    }
     if (script.includes("redis-lock:renew-v1")) {
       if (await this.get(keys[0]) !== argv[0]) return 0;
       return this.pexpire(keys[0], argv[1]);

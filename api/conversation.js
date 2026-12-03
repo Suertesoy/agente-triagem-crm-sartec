@@ -10,6 +10,7 @@ import { getReviewConfig, configBlockReason, derivePostSaleView } from "../lib/p
 import { buildBriefingView } from "../lib/agent/briefing.js";
 import { panelOf } from "../lib/panel.js";
 import { deriveTemplateFailure } from "../lib/template-delivery.js";
+import { listInboxForPhone } from "../lib/inbox.js";
 
 let redisClient = null;
 
@@ -228,6 +229,9 @@ async function handler(req, res) {
 
     const windowInfo = computeWindowInfo(session);
     const reviewConfig = getReviewConfig();
+    // Mensagens recebidas que ainda NÃO foram incorporadas ao atendimento (recebimento durável) — não é falha de template.
+    let inboxPending = [];
+    try { inboxPending = (await listInboxForPhone(getRedis(), resolvedPhone)).filter((x) => x.estado !== "em_processamento"); } catch { /* sem o aviso, a conversa segue */ }
     const isArchiveKey = !!(key && key.includes(":archive:"));
 
     return res.status(200).json({
@@ -254,6 +258,7 @@ async function handler(req, res) {
       escola:         session.escola         || "",
       serie:          session.serie          || "",
       schoolList:     session.schoolList     || null,
+      inboxPending,
       // Janela de 24h
       ...windowInfo,
       // Atendente ativo

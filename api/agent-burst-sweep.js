@@ -50,11 +50,14 @@ import {
   planConversationalTurnV2,
   applyConversationalTurnV2,
   loadPendingTurnMediaV2,
+  processRecoveredInbound,
 } from "./webhook.js";
+import { listRecoverableInbound, resumeInbound, listPendingForPhone } from "../lib/inbox.js";
+import { runWithDeadline, INVOCATION_BUDGET_MS } from "../lib/deadline.js";
 import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
 import { ownershipFingerprint, deriveAttendanceState, publicReplyAllowed } from "../lib/agent/v2/attendance.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
-import { cycleClientTexts } from "../lib/agent/v2/context.js";
+import { cycleClientTexts, pendingClientMessages } from "../lib/agent/v2/context.js";
 
 // Turno que ficou pendente além disso (cron parado) não recebe resposta tardia
 // com contexto velho: vai direto para a fila humana.
@@ -72,6 +75,10 @@ export const SWEEP_HEARTBEAT_KEY = "crm-health:lastSweep";
  * "processed" | "not_due" | "orphan" | "already_handled" | "discarded" |
  * "stale_to_human" | "retry" | "escalated" | "nothing_to_answer"
  */
+export async function closeBurstForPhone(redis, phone, now = Date.now()) {
+  return closeBurst(redis, phone, now);
+}
+
 async function closeBurst(redis, phone, now) {
   // ── Fase 1 (lock): validar e preparar ──────────────────────────────────────
   const plan = await withSessionLock(redis, phone, async () => {
@@ -81,6 +88,9 @@ async function closeBurst(redis, phone, now) {
       return { kind: "orphan" };
     }
     if (fresh.dueAt > now) return { kind: "not_due" }; // uma mensagem nova estendeu o turno
+    // A2: mensagem/mídia deste telefone ainda sendo processada (ex.: foto baixando/subindo ao R2): o agente não
+    // pode concluir que "nenhuma imagem chegou". Espera; um registro preso por >90 s deixa de bloquear.
+    if ((await listPendingForPhone(redis, phone, { now })).length) return { kind: "inbound_pending" };
 
     const session = await loadSession(phone);
     // V2: turno agrupado de conversa já encaminhada (aguardando a equipe) — vale
@@ -108,9 +118,14 @@ async function closeBurst(redis, phone, now) {
       return { kind: "stale_to_human" };
     }
 
+    // Nada pendente do cliente (já respondido, ex.: retomada/reentrega): não gera outra resposta.
+    if (isConversationalV2Enabled() && !pendingClientMessages(session).length) {
+      await clearBurst(redis, phone);
+      return { kind: "nothing_to_answer" };
+    }
     if (isConversationalV2Enabled()) {
       // V2: o contexto é montado a partir desta mesma sessão, fora do lock (fase 2).
-      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session, postHandoff: postHandoffTurn };
+      return { kind: "run_v2", generation: fresh.generation, histLen: session.history.length, session, postHandoff: postHandoffTurn, events: fresh.events || [] };
     }
 
     const prep = await prepareAgentCall(phone, session, {});
@@ -193,10 +208,20 @@ async function closeBurst(redis, phone, now) {
 async function closeBurstV2(redis, phone, plan) {
   // Todas as fotos/PDFs do turno vão juntas com o texto (fora do lock, como a chamada ao modelo).
   const { mediaPayload, mediaReadable, mediaRefs } = await loadPendingTurnMediaV2(plan.session);
-  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs });
-  if (v2.error) {
+  const v2 = await planConversationalTurnV2(phone, plan.session, { mediaPayload, mediaReadable, mediaRefs, events: plan.events || [] });
+  // B1: decisão inválida/truncada (sem decisão completa) é tratada como falha TEMPORÁRIA: o turno continua
+  // pendente e é refeito na próxima passada; só ao esgotar as tentativas cai no encaminhamento de segurança.
+  const noDecision = !v2.skipped && !v2.decision;
+  // Pedido explícito de humano/reclamação/urgência: o encaminhamento não depende do modelo. Com a IA indisponível
+  // ou sem decisão válida, encaminha na hora pelo gatilho determinístico (texto aprovado) — sem "problema técnico".
+  if ((v2.error || noDecision) && !v2.skipped) {
+    const pendingText = pendingUserTurn(plan.session).text;
+    v2.forcedTrigger = deterministicHandoffTrigger(pendingText, { explicitHuman: detectExplicitHumanRequest(pendingText) });
+  }
+  if ((v2.error || noDecision) && !v2.forcedTrigger) {
     const attempts = await recordBurstAttempt(redis, phone);
-    console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${v2.error.message}`);
+    const why = v2.error ? v2.error.message : `decisão inválida (${v2.failure?.reason || "sem_ferramenta"})`;
+    console.error(`[BurstSweep] ⚠️ modelo (V2) falhou +${phone} (tentativa ${attempts}/${MAX_ATTEMPTS}): ${why}`);
     if (attempts < MAX_ATTEMPTS) return "retry";
   }
   const applied = await withSessionLock(redis, phone, async () => {
@@ -208,6 +233,8 @@ async function closeBurstV2(redis, phone, plan) {
       return { discarded: "already_handled" };
     }
     if (rec.generation !== plan.generation || session.history.length !== plan.histLen) return { discarded: "stale_result" };
+    // A2: chegou mensagem/mídia (ainda em processamento) durante a geração — o resultado é obsoleto.
+    if ((await listPendingForPhone(redis, phone)).length) return { discarded: "inbound_pending" };
     if (ownershipFingerprint(session) !== v2.startedFingerprint) {
       await clearBurst(redis, phone);
       return { discarded: "ownership_changed" };
@@ -221,7 +248,7 @@ async function closeBurstV2(redis, phone, plan) {
     return "discarded";
   }
   if (applied.reply) await dispatchAgentReply(phone, applied.reply);
-  return v2.error ? "escalated" : "processed";
+  return v2.error || noDecision ? "escalated" : "processed";
 }
 
 /**
@@ -305,8 +332,33 @@ function passGapMs() {
   return Number.isFinite(v) && v >= 0 ? v : 30000;
 }
 
+/**
+ * A1: retoma mensagens recebidas (gravadas no recebimento durável) cujo processamento foi interrompido
+ * ou adiado (lock/Redis indisponível, função encerrada). Só mexe em registros sem posse ativa.
+ */
+export async function recoverInboundMessages(redis, { now = Date.now(), olderThanMs = Number(process.env.INBOX_RECOVERY_MIN_AGE_MS ?? 20000) } = {}) {
+  const out = { resumed: 0, still_failing: 0, duplicates: 0, busy: 0 };
+  const recs = await listRecoverableInbound(redis, { olderThanMs, now });
+  for (const rec of recs) {
+    try {
+      const r = await resumeInbound(redis, rec, () => processRecoveredInbound(rec));
+      if (r.status === "processed") out.resumed++;
+      else if (r.status === "duplicate") out.duplicates++;
+      else if (r.status === "in_progress") out.busy++;
+      else out.still_failing++;
+    } catch (err) {
+      out.still_failing++;
+      console.error(`[Inbox] ⚠️ retomada ${String(rec.id).slice(-8)}: ${err.message}`);
+    }
+  }
+  return out;
+}
+
 async function runPass(redis) {
   const now = Date.now();
+  let inbox = { resumed: 0, still_failing: 0, duplicates: 0, busy: 0 };
+  try { inbox = await recoverInboundMessages(redis, { now }); }
+  catch (err) { console.error(`[Inbox] ⚠️ varredura de recebimento: ${err.message}`); }
   const phones = await getPendingBurstPhones(redis);
 
   const counts = { processed: 0, skipped: 0, orphans: 0, stale: 0, retried: 0, discarded: 0 };
@@ -336,7 +388,7 @@ async function runPass(redis) {
   try {
     await redis.set(
       SWEEP_HEARTBEAT_KEY,
-      JSON.stringify({ at: now, pending: phones.length, ...counts, errors: errors.length, triageMarked }),
+      JSON.stringify({ at: now, pending: phones.length, ...counts, errors: errors.length, triageMarked, inbox }),
       "EX", 86400
     );
   } catch (err) {
@@ -346,12 +398,18 @@ async function runPass(redis) {
   console.log(
     `[BurstSweep] ✅ pendentes=${phones.length} processados=${counts.processed} adiados=${counts.skipped}` +
     ` órfãos=${counts.orphans} atrasados=${counts.stale} novas_tentativas=${counts.retried}` +
-    ` descartados=${counts.discarded} erros=${errors.length} triagem_marcada=${triageMarked}`
+    ` descartados=${counts.discarded} erros=${errors.length} triagem_marcada=${triageMarked}` +
+    ` inbox_retomadas=${inbox.resumed} inbox_falhando=${inbox.still_failing}`
   );
   return { pending: phones.length, ...counts, errors, triageMarked };
 }
 
-export default async function handler(req, res) {
+// O prazo cobre as DUAS passadas (t=0 e t=30 s): a segunda não começa turnos que não cabem nos 60 s da função.
+export default function handler(req, res) {
+  return runWithDeadline(INVOCATION_BUDGET_MS, () => sweepHandler(req, res));
+}
+
+async function sweepHandler(req, res) {
   if (req.method !== "GET" && req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
   }

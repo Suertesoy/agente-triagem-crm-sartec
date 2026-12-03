@@ -8,6 +8,7 @@ import {
   FakeRedis, rawClient, anthropicSpy, outboundMessages, sendText, callBurstSweep, callQueue,
   getSession, forceSetSession, invoke, newAuthHeaders, REPO,
 } from "./helpers/harness.js";
+import { completeTurn } from "./helpers/v2-fixtures.js";
 import { deliveryFeeCents, parseBRLToCents, deliveryHintsFromText, DELIVERY_POLICY_TEXT } from "../lib/agent/delivery.js";
 import { easterSunday, holidaysFor, lookupDate, HOLIDAY_YEARS, HOLIDAY_BASE_VERSION, HOLIDAY_SOURCES } from "../lib/agent/calendar/holidays-sjc.js";
 import { buildTemporalContext, localParts } from "../lib/agent/calendar/store-hours.js";
@@ -42,7 +43,7 @@ const turn = (over = {}) => ({
   ...over,
 });
 const toolResponse = (input) => ({
-  content: [{ type: "tool_use", id: "toolu_v211", name: TURN_TOOL_NAME, input }],
+  content: [{ type: "tool_use", id: "toolu_v211", name: TURN_TOOL_NAME, input: completeTurn(input) }],
   usage: { input_tokens: 900, output_tokens: 120, cache_read_input_tokens: 3000, cache_creation_input_tokens: 0 },
   stop_reason: "tool_use",
 });
