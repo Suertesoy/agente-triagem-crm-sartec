@@ -110,7 +110,7 @@ function getS3() {
  *
  * @param {Buffer}  buffer
  * @param {string}  mimeType
- * @param {string}  phone      número do cliente (ex: "5511999887766")
+ * @param {string}  phone      número do cliente (ex: "5511999990000")
  * @param {string}  messageId  ID da mensagem Meta (usado para unicidade da chave)
  * @returns {Promise<{storageProvider, storageKey, bucket, mimeType, size}|null>}
  */

@@ -15,6 +15,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 process.env.WHATSAPP_VERIFY_TOKEN    = "test-verify-token";
 process.env.WHATSAPP_ACCESS_TOKEN    = "test-access-token";
 process.env.WHATSAPP_PHONE_NUMBER_ID = "1234567890";
+process.env.DENISE_WHATSAPP_PHONE    = "5511999990009"; // fictício: o destino real vem da variável da Vercel
 process.env.ANTHROPIC_API_KEY        = "test-key";
 process.env.REDIS_URL                = "redis://fake";
 process.env.R2_DISABLED              = "true"; // evita chamadas reais ao S3/R2 nos testes de mídia

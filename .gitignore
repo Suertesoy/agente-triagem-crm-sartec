@@ -29,3 +29,16 @@ fix_card.js
 
 # resultados locais do laboratório do agente V2
 tools/agent-v2-lab/out/
+
+# Dados reais: nunca versionar (use pasta fora do repositório)
+.local/
+recovery-*.json
+*-dry-run*.json
+*.audit.json
+*audit-*.json
+exportacao*/
+export-*/
+tmp-eval-lists/
+*.env.pull
+.env.pulled*
+!docs/examples/*.json
