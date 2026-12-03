@@ -9,7 +9,7 @@ import { TURN_TOOL_NAME } from "../lib/agent/v2/tool.js";
 import {
   extractSchoolLists, validateListResponse, detectIgnoreStruckInstruction, LIST_TOOL, LIST_TOOL_NAME, LIST_LIMITS, LIST_SYSTEM_PROMPT,
 } from "../lib/school-list/extraction.js";
-import { applyCommercialPolicy } from "../lib/school-list/commercial.js";
+import { applyCommercialPolicy, getCommercialPolicy } from "../lib/school-list/commercial.js";
 import { buildListApplication } from "../lib/school-list/apply.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -62,12 +62,14 @@ describe("B2 — itens riscados (duas listas, instrução na legenda)", () => {
     assert.equal(ex.status, "completa");
     assert.equal(ex.ignorarRiscados, true);
     const app = buildListApplication(ex, { effectiveText: TEXT, fileIds: ["wamid.1", "wamid.2"] });
-    assert.deepEqual(app.schoolList.items, ["2x Caderno 10 matérias (capa dura)", "1x Tesoura", "1x Estojo", "1x Régua 30 cm"]);
-    assert.equal(app.schoolList.excludedItems.length, 2);
-    assert.ok(app.schoolList.excludedItems.every((x) => /riscado, fora do orçamento a pedido do cliente/.test(x)));
-    assert.deepEqual(app.briefing.itens.filter((i) => i.situacao === "cancelado").map((i) => i.produto), ["Lápis preto", "Cola bastão"]);
-    assert.equal(app.briefing.itens.filter((i) => i.situacao === "ativo").length, 4);
-    assert.equal(app.schoolList.extraction.counts.ativos, 4, "totais só com os ativos");
+    // Política confirmada: o estojo sai da cotação automática (continua identificado, com o motivo).
+    assert.deepEqual(app.schoolList.items, ["2x Caderno 10 matérias (capa dura)", "1x Tesoura", "1x Régua 30 cm"]);
+    assert.equal(app.schoolList.excludedItems.length, 3);
+    assert.equal(app.schoolList.excludedItems.filter((x) => /riscado, fora do orçamento a pedido do cliente/.test(x)).length, 2);
+    assert.ok(app.schoolList.excludedItems.some((x) => /1x Estojo — fora da cotação por política comercial/.test(x)));
+    assert.deepEqual(app.briefing.itens.filter((i) => i.situacao === "cancelado").map((i) => i.produto), ["Lápis preto", "Cola bastão"], "só os riscados a pedido são cancelados");
+    assert.equal(app.briefing.itens.filter((i) => i.situacao === "ativo").length, 3);
+    assert.equal(app.schoolList.extraction.counts.ativos, 3, "totais só com os ativos");
     assert.deepEqual(ex.items.map((x) => [x.fonte.arquivo, x.fonte.ordem]), [[1, 1], [1, 2], [1, 3], [1, 4], [2, 1], [2, 2]]);
     assert.ok(reqText(client.reqs[0]).includes("itens riscados não precisam"), "a instrução do cliente chega ao modelo");
     assert.deepEqual(client.reqs[0].tool_choice, { type: "tool", name: LIST_TOOL_NAME });
@@ -125,22 +127,28 @@ describe("B2 — fidelidade × regras comerciais", () => {
       it("Mochila", "1", "", "ativo", "", { categoria: "mochila" }),
     ] }))), [file()], "");
     const app = buildListApplication(ex);
-    assert.equal(app.schoolList.items.length, 5);
+    assert.equal(app.schoolList.items.length, 3, "o estojo e a mochila saem (política); os materiais contidos seguem identificados e na cotação");
     assert.ok(app.schoolList.items.includes("2x Lápis preto [em: Estojo completo]"));
+    assert.equal(app.schoolList.excludedItems.length, 2);
     assert.deepEqual(ex.items.filter((x) => x.categoria !== "material").map((x) => x.categoria), ["estojo", "mochila"]);
   });
-  test("política comercial SEPARADA: mochila/estojo fora da cotação continuam identificados e fora dos totais", async () => {
-    const ex = await run(listClient(listResp(listInput({ itens: [it("Mochila", "1", "", "ativo", "", { categoria: "mochila" }), it("Estojo", "1", "", "ativo", "", { categoria: "estojo" }), it("Caderno", "2")] }))), [file()], "");
-    assert.equal(applyCommercialPolicy(ex).cotacao.length, 3, "padrão: nenhuma categoria sai da cotação sozinha");
-    const policy = { categoriasForaDaCotacao: ["mochila", "estojo"] };
-    const r = applyCommercialPolicy(ex, policy);
+  test("política comercial: mochila/estojo FORA da cotação automática, identificados com quantidade, descrição original e motivo", async () => {
+    const ex = await run(listClient(listResp(listInput({ itens: [it("Mochila", "1", "azul com rodinhas", "ativo", "", { categoria: "mochila" }), it("Estojo", "2", "duplo", "ativo", "", { categoria: "estojo" }), it("Caderno", "2")] }))), [file()], "");
+    assert.deepEqual(getCommercialPolicy({}).categoriasForaDaCotacao, ["mochila", "estojo"], "padrão confirmado");
+    const r = applyCommercialPolicy(ex);
     assert.deepEqual(r.cotacao.map((x) => x.produto), ["Caderno"]);
-    assert.deepEqual(r.foraDaCotacao.map((x) => [x.item.produto, x.motivo, x.item.categoria]), [["Mochila", "politica_comercial", "mochila"], ["Estojo", "politica_comercial", "estojo"]]);
-    const app = buildListApplication(ex, { policy });
+    assert.deepEqual(r.foraDaCotacao.map((x) => [x.item.produto, x.item.quantidade, x.item.caracteristicas, x.motivo, x.item.categoria]),
+      [["Mochila", "1", "azul com rodinhas", "politica_comercial", "mochila"], ["Estojo", "2", "duplo", "politica_comercial", "estojo"]]);
+    const app = buildListApplication(ex);
+    assert.deepEqual(app.schoolList.excludedItems, ["1x Mochila (azul com rodinhas) — fora da cotação por política comercial", "2x Estojo (duplo) — fora da cotação por política comercial"]);
     assert.equal(app.schoolList.items.length, 1);
-    assert.equal(app.schoolList.excludedItems.length, 2);
-    assert.equal(app.briefing.itens.filter((i) => i.situacao === "ativo").length, 1, "itens fora da cotação não entram nos totais");
-    assert.ok(app.schoolList.byFile.arquivo_1.fieis.some((x) => x.c === "mochila"), "a leitura fiel preserva a identificação");
+    assert.equal(app.briefing.itens.filter((i) => i.situacao === "ativo").length, 1, "fora dos totais da cotação");
+    assert.equal(app.briefing.itens.filter((i) => i.situacao === "cancelado").length, 0, "não é 'cancelado': é política, não pedido do cliente");
+    assert.ok(app.schoolList.byFile.arquivo_1.fieis.some((x) => x.c === "mochila") && app.schoolList.byFile.arquivo_1.fieis.some((x) => x.c === "estojo"), "a leitura fiel preserva a identificação");
+  });
+  test("a política é configurável sem deploy (vazio desliga) e categorias inválidas são ignoradas", () => {
+    assert.deepEqual(getCommercialPolicy({ SCHOOL_LIST_EXCLUDE_CATEGORIES: "" }).categoriasForaDaCotacao, []);
+    assert.deepEqual(getCommercialPolicy({ SCHOOL_LIST_EXCLUDE_CATEGORIES: "mochila, xyz" }).categoriasForaDaCotacao, ["mochila"]);
   });
 });
 
@@ -271,7 +279,8 @@ describe("B2 — vários arquivos em LOTES: ordem, rastreabilidade e nenhum arqu
     const again = buildListApplication(await mk([it("Caderno", "2"), it("Lápis", "5")]), { fileIds: ["w1"], prevSchoolList: first.schoolList });
     assert.equal(again.schoolList.items.length, 2);
     const more = buildListApplication(await mk([it("Mochila", "1", "", "ativo", "", { categoria: "mochila" })]), { fileIds: ["w2"], prevSchoolList: again.schoolList });
-    assert.deepEqual(more.schoolList.items, ["2x Caderno", "5x Lápis", "1x Mochila"]);
+    assert.deepEqual(more.schoolList.items, ["2x Caderno", "5x Lápis"]);
+    assert.equal(more.schoolList.excludedItems.length, 1, "a mochila do arquivo novo entra como fora da cotação");
   });
   test("arquivo que falha não derruba os demais: incompleta com o que foi lido", async () => {
     const ok = listResp(listInput({ itens: [it("Caderno", "2")] }));
@@ -336,12 +345,12 @@ describe("B2 — pelo sweep (V2 ligado)", () => {
     const s = await getSession(phone);
     assert.equal(s.handoffDone, true);
     assert.notEqual(s.handoffReason, "erro_tecnico");
-    assert.deepEqual(s.briefing.itens.filter((i) => i.situacao === "ativo").map((i) => i.produto), ["Caderno", "Tesoura", "Estojo"]);
+    assert.deepEqual(s.briefing.itens.filter((i) => i.situacao === "ativo").map((i) => i.produto), ["Caderno", "Tesoura"]);
     assert.deepEqual(s.briefing.itens.filter((i) => i.situacao === "cancelado").map((i) => i.produto), ["Lápis preto", "Cola bastão"]);
-    assert.deepEqual(s.schoolList.items, ["2x Caderno", "1x Tesoura", "1x Estojo"]);
-    assert.equal(s.schoolList.excludedItems.length, 2);
+    assert.deepEqual(s.schoolList.items, ["2x Caderno", "1x Tesoura"]);
+    assert.equal(s.schoolList.excludedItems.length, 3, "2 riscados a pedido + o estojo (política comercial)");
     assert.equal(s.schoolList.extraction.status, "completa");
-    assert.deepEqual(s.agentItems, ["2 Caderno", "1 Tesoura", "1 Estojo"]);
+    assert.deepEqual(s.agentItems, ["2 Caderno", "1 Tesoura"]);
   });
 
   test("7 imagens no mesmo turno: a decisão lê as 5 primeiras, a extração lê as 7 (em lotes); nada é descartado nem vai para 'não interpretada'", async () => {
@@ -359,6 +368,20 @@ describe("B2 — pelo sweep (V2 ligado)", () => {
     assert.notEqual(s.handoffReason, "midia_nao_interpretada");
     assert.equal(s.schoolList.items.length, 7);
     assert.equal(s.schoolList.extraction.status, "completa");
+  });
+
+  test("pedido DIRETO de mochila/estojo (fora de lista escolar) NÃO é afetado pela política: nenhuma extração, itens do pedido intactos", async () => {
+    const phone = "5519950000004";
+    const seen = script({ turn: () => turnResp({ intencao: "compra_produto", acao: "encaminhar_humano", motivo: "estoque_preco", itens: [
+      { produto: "Mochila", quantidade: "1", caracteristicas: "preta", situacao: "ativo" }, { produto: "Estojo", quantidade: "2", caracteristicas: "", situacao: "ativo" }], resposta: "Anotei! Já deixei com a equipe verificar." }), list: () => { throw new Error("não deveria extrair"); } });
+    await start(phone, "b2d");
+    await sendText(phone, "quero comprar uma mochila preta e 2 estojos", { msgId: "b2d_1" });
+    await sleep(80);
+    await callBurstSweep();
+    assert.equal(seen.list.length, 0, "sem extração de lista");
+    const s = await getSession(phone);
+    assert.equal(s.schoolList ?? null, null);
+    assert.deepEqual(s.briefing.itens.filter((i) => i.situacao === "ativo").map((i) => i.produto), ["Mochila", "Estojo"], "continuam como itens do pedido");
   });
 
   test("extração incompleta não é tratada como completa: pendência para a equipe, encaminhamento segue", async () => {
