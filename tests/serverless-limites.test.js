@@ -11,6 +11,7 @@ import { completeTurn } from "./helpers/v2-fixtures.js";
 import { TURN_TOOL_NAME } from "../lib/agent/v2/tool.js";
 import { runWithDeadline, remainingMs, assertTimeLeft, DeadlineExceededError, INVOCATION_BUDGET_MS } from "../lib/deadline.js";
 import { callTurnModel, callValidatedTurn, TURN_LIMITS } from "../lib/agent/v2/engine.js";
+import { extractSchoolLists, LIST_TOOL_NAME } from "../lib/school-list/extraction.js";
 
 const bodies = (calls) => outboundMessages(calls).map((m) => m.text?.body ?? m.interactive?.body?.text ?? null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -53,6 +54,13 @@ describe("prazo único por invocação", () => {
     const b = await runWithDeadline(40_000, () => callValidatedTurn({ client: withTime, model: "claude-haiku-5-5", effort: "low", content }));
     assert.equal(withTime.reqs.length, 2);
     assert.ok(b.decision);
+  });
+  test("extração de lista: sem tempo, para de abrir chamadas e marca incompleta (nunca 'completa')", async () => {
+    const client = fakeClient({ content: [{ type: "tool_use", name: LIST_TOOL_NAME, input: { aluno: "", escola: "", serie: "", itens: [{ posicao: 1, produto: "A", quantidade: "1", caracteristicas: "", situacao: "ativo", observacao: "", grupo: "", categoria: "material", duvida: "" }], continua: true, ultimo_item: "A", instrucoes_do_cliente: [], cliente_pediu_ignorar_riscados: false, legibilidade: "boa", observacoes: "" } }], usage: { input_tokens: 100, output_tokens: 100 }, stop_reason: "tool_use" });
+    const ex = await runWithDeadline(7_000, () => extractSchoolLists({ client, model: "claude-haiku-4-5-20251001", files: [{ mimeType: "image/png", base64: "AA==" }], userText: "" }));
+    assert.equal(client.reqs.length, 0, "sem tempo: nenhuma chamada");
+    assert.notEqual(ex.status, "completa");
+    assert.ok(ex.issues.includes("prazo_da_invocacao"));
   });
 });
 

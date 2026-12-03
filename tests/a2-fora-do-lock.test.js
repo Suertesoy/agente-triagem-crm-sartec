@@ -56,7 +56,7 @@ describe("A2 — nenhuma chamada de IA sob o lock", () => {
     await seedPj(phone);
     let second;
     anthropicSpy.setResponder(async (params) => {
-      if (!params.tools) return anthropicSpy.textResponse("{}");
+      if (!params.tools || params.tools[0]?.name === "registrar_lista") return anthropicSpy.textResponse("{}");
       // Com o modelo "pensando", chega outra mensagem — antes ela esperava o lock e estourava.
       second = second || postWebhook(textWebhookBody(phone, "Precisamos de 50 uni", { msgId: "a2_m2" }));
       await sleep(80);
@@ -159,7 +159,7 @@ describe("A2 — mídia pendente e revalidação", () => {
     await seedPj(phone);
     let injected = false;
     anthropicSpy.setResponder(async (params) => {
-      if (!params.tools) return anthropicSpy.textResponse("{}");
+      if (!params.tools || params.tools[0]?.name === "registrar_lista") return anthropicSpy.textResponse("{}");
       if (!injected) { injected = true; await recordInbound(rawClient, { id: "wamid.LATE", from: phone, name: "C", message: { id: "wamid.LATE", from: phone, type: "image", image: { id: "m" } } }); }
       return apiTurn({ acao: "encaminhar_humano", motivo: "orcamento_lista", intencao: "orcamento_lista" });
     });
@@ -176,7 +176,7 @@ describe("A2 — mídia pendente e revalidação", () => {
     const phone = "5519940000009";
     await seedPj(phone);
     anthropicSpy.setResponder(async (params) => {
-      if (!params.tools) return anthropicSpy.textResponse("{}");
+      if (!params.tools || params.tools[0]?.name === "registrar_lista") return anthropicSpy.textResponse("{}");
       await forceSetSession(phone, (s) => { s.humanOwnership = { assumedAt: new Date().toISOString(), attendantName: "Atendente Fictícia", cycleId: s.cycleId || null }; });
       return apiTurn({ acao: "encaminhar_humano", motivo: "orcamento_lista" });
     });
