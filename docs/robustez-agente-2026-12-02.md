@@ -1,6 +1,6 @@
 # Robustez do agente de triagem — entrega 1 (estabilidade): A1, B1, A2 + endurecimento (02/12/2026)
 
-Origem: casos Isabelle Coiado (lock indisponível, mensagens perdidas) e Priscila Aurelio (`max_tokens`, `sem_decisao`).
+Origem: dois casos reais de 02/12/2026 — o cliente A (lock indisponível, mensagens perdidas) e o cliente B (`max_tokens`, `sem_decisao`). Os nomes e telefones foram removidos do repositório (higienização de 03/12/2026).
 Base: `main` em `1814527` (inclui a PR #10 — falha de template). **Não publicada.** Esta entrega NÃO contém a nova leitura de listas
 escolares (B2), que vai numa segunda entrega (`docs/listas-escolares-b2-2026-12-02.md`).
 
@@ -40,10 +40,10 @@ escolares (B2), que vai numa segunda entrega (`docs/listas-escolares-b2-2026-12-
 As variáveis de comportamento da Vercel são do tipo **Sensitive** (não legíveis). Evidência: logs `[AgentV2]` em produção (V2 **ligado**, modelo `claude-haiku-5-5`); nenhum trace `briefing_silencioso` nos 96 turnos retidos (briefing silencioso **desligado**, como decidido em 01/12). Não definidas (valores padrão): `AGENT_V2_MAX_OUTPUT_TOKENS` (=4096), `AGENT_BURST_PJ_QUIET_MS` (=3000), `AGENT_BURST_PJ_MAX_MS` (=20000), `AGENT_BURST_INLINE_MAX_MS`, `INBOX_*`, `AGENT_V2_EFFORT` (=low), `AGENT_BURST_*`.
 Os caminhos **legado** (V2 desligada) e **briefing silencioso** continuam chamando a IA sob o lock: ao subir, o webhook agora registra `[Config] ⚠️ …` se algum deles estiver ligado.
 
-## Recuperação dos atendimentos anteriores (somente dry-run)
-`scripts/recover-lost-inbound.mjs` (sem modo de aplicação) e `docs/recuperacao-dry-run-2026-12-02.json`:
-- **Isabelle**: 1 nota interna (capacidade 15 L/7 kg), horário original `2026-12-02T18:45:06.773Z`, origem = log da requisição `qg4pw-…`; mais 1 **opcional** ("50 uni", reenviada pelo cliente às 18:48). Notas internas: não alteram janela, não viram turno, não vão ao cliente.
-- **2 PDFs** (01/12): entradas de documento com `mediaStorageKey` no R2 (`media/5512982231239/202612/1946182929697656.pdf` e `…/3436701309835765.pdf`), horários `16:41:25.566Z` e `16:47:56.565Z`, sem `metaMessageId` (não consta nos logs). O upload foi confirmado nos logs; o HEAD no R2 não pôde ser feito aqui (credenciais R2 são Sensitive) e deve ser feito na aplicação.
+## Recuperação dos atendimentos anteriores
+`scripts/recover-lost-inbound.mjs` (dry-run, sem modo de aplicação) recebe os casos por `--plan <arquivo.json>` **fora do repositório** (modelo fictício em `docs/examples/recovery-plan.example.json`); o script recusa `--plan`/`--out` dentro do repositório.
+- **Cliente A**: 1 nota interna (capacidade 15 L/7 kg) com o horário original do log; **aplicada e verificada em 03/12/2026** (idempotente, backup e auditoria no Redis). A segunda mensagem (quantidade) não foi recuperada, por decisão.
+- **2 PDFs de outro cliente** (01/12): entradas de documento com `mediaStorageKey` no R2, sem `metaMessageId`. O upload foi confirmado nos logs; **a recuperação segue pendente** até verificar a existência e a integridade dos objetos no R2 (credenciais de leitura do R2 são Sensitive na Vercel). Não criar endpoint público ou permanente para isso.
 - **Kit Costura**: não recuperar (URL de divulgação), sem justificativa operacional.
 
 ## Testes

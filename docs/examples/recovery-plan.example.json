@@ -1,0 +1,33 @@
+[
+  {
+    "id": "exemplo-texto",
+    "phone": "5511999990000",
+    "label": "Cliente Exemplo — texto que não chegou ao histórico",
+    "kind": "texto",
+    "checkAbsentText": "trecho único da mensagem",
+    "record": {
+      "role": "system", "messageType": "internal_note", "origin": "recovery", "recoveredFromLogs": true,
+      "content": "[Recuperado dos logs — mensagem do CLIENTE] \"texto fictício\"",
+      "createdAt": "2026-01-01T12:00:00.000Z"
+    },
+    "source": { "vercelRequestId": "xxxxx-0000000000000-000000000000", "logLine": "[Msg] ... (horário do log)" },
+    "why": "Nota interna: não altera janela de 24 h, não vira turno do agente e não é enviada ao cliente."
+  },
+  {
+    "id": "exemplo-pdf",
+    "phone": "5511999990001",
+    "label": "PDF de exemplo — arquivo no R2, ausente do histórico",
+    "kind": "pdf",
+    "mediaId": "0000000000000001",
+    "uploadAt": "2026-01-01T12:00:03.000Z",
+    "storageKey": "media/5511999990001/202601/0000000000000001.pdf",
+    "record": {
+      "role": "user", "content": "O cliente enviou um PDF.", "mediaType": "document", "mediaMimeType": "application/pdf",
+      "mediaStorageKey": "media/5511999990001/202601/0000000000000001.pdf", "mediaStorageProvider": "r2", "mediaSize": 1000,
+      "mediaFilename": "documento.pdf", "mediaId": "0000000000000001", "recovered": true, "recoveredFromLogs": true,
+      "createdAt": "2026-01-01T12:00:00.000Z"
+    },
+    "source": { "vercelRequestId": "xxxxx-0000000000000-000000000000", "logLine": "[R2] upload ok key=…" },
+    "why": "Sem metaMessageId. Inserida na posição cronológica; não altera estágio, prioridade, janela nem handoff."
+  }
+]

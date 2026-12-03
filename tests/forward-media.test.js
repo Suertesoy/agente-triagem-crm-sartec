@@ -54,8 +54,8 @@ test("contexto para Denise identifica nome e telefone sem alterar sessão", () =
   const session = { clientName: "João Silva", pipelineStatus: "novo" };
   const before = structuredClone(session);
   assert.equal(
-    buildContextCaption(session, "5512981294546"),
-    "Arquivo recebido de João Silva — +55 12 98129 4546"
+    buildContextCaption(session, "5511999990000"),
+    "Arquivo recebido de João Silva — +55 11 99999 0000"
   );
   assert.deepEqual(session, before);
 });

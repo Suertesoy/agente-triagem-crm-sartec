@@ -100,3 +100,28 @@ test("mídia de áudio não é encaminhável para Denise (fora de escopo desta a
   const events = await rawClient.lrange("sartec:metrics:denise_forwards", 0, -1);
   assert.equal(events.length, 0);
 });
+
+test("o destino do encaminhamento vem de DENISE_WHATSAPP_PHONE (sem número padrão no código)", async () => {
+  const phone = "5512900000504";
+  await seedForwardableSession(phone);
+  const originalFetch = globalThis.fetch;
+  const sentTo = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).endsWith("/messages")) sentTo.push(JSON.parse(opts.body).to);
+    return originalFetch(url, opts);
+  };
+  try {
+    const { res } = await callForwardMedia({ sourcePhone: phone, historyIndex: 0, messageId: "wamid_in_1" });
+    assert.equal(res._status, 200);
+    assert.deepEqual(sentTo, ["5511999990009"]);
+
+    const saved = process.env.DENISE_WHATSAPP_PHONE;
+    delete process.env.DENISE_WHATSAPP_PHONE;
+    sentTo.length = 0;
+    try {
+      const r2 = await callForwardMedia({ sourcePhone: phone, historyIndex: 0, messageId: "wamid_in_1" });
+      assert.equal(r2.res._status, 500, "sem a variável: falha clara, sem enviar para ninguém");
+      assert.deepEqual(sentTo, []);
+    } finally { process.env.DENISE_WHATSAPP_PHONE = saved; }
+  } finally { globalThis.fetch = originalFetch; }
+});
