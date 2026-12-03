@@ -41,4 +41,4 @@ node scripts/eval-b2-paid.mjs tmp-eval-lists
 ```
 
 ## Testes
-Entrega 2: 1.094 testes, 1.093 passam (única falha: `v212`, preexistente). B2: 30 testes (inclui 45/85/125 itens, 12 e 25 arquivos, texto longo, política comercial, conjuntos, sulfitão, integração pelo sweep com 2 e 7 imagens).
+Entrega 2: 1.095 testes, 1.094 passam (única falha: `v212`, preexistente/intermitente no Windows por CRLF). B2: 30 testes (inclui 45/85/125 itens, 12 e 25 arquivos, texto longo, política comercial, conjuntos, sulfitão, integração pelo sweep com 2 e 7 imagens).
