@@ -7942,7 +7942,9 @@ function showInboxAlerts(alerts) {
   el.style.display = openModalPhone ? "none" : ""; // com a conversa aberta, a faixa dentro dela já avisa (e o banner cobriria o cabeçalho no celular)
   const total = alerts.reduce((n, a) => n + (a.total || 0), 0);
   el.innerHTML = `⚠ ${total} ${total === 1 ? "mensagem recebida ainda não foi incorporada" : "mensagens recebidas ainda não foram incorporadas"} ao atendimento. Abra a conversa para ver o conteúdo:<br>` +
-    alerts.slice(0, 4).map((a) => `<button type="button" data-inbox-phone="${esc(a.phone)}">${esc(a.nome || a.phone)} (${a.total})</button>`).join("") +
+    alerts.slice(0, 4).map((a) => a.semSessao
+      ? `<div style="margin-top:3px;"><strong>${esc(a.nome || a.phone)}</strong> (sem conversa aberta): ${a.amostra.map((t) => "“" + esc(t) + "”").join(" · ")}</div>`
+      : `<button type="button" data-inbox-phone="${esc(a.phone)}">${esc(a.nome || a.phone)} (${a.total})</button>`).join("") +
     (alerts.length > 4 ? ` +${alerts.length - 4}` : "");
   el.querySelectorAll("[data-inbox-phone]").forEach((b) => b.addEventListener("click", () => openChat(b.dataset.inboxPhone)));
 }
