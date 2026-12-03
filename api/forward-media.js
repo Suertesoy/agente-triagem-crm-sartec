@@ -10,7 +10,8 @@ import Redis from "ioredis";
 import { downloadMedia, getMediaExtension } from "./_lib/media-storage.js";
 import { withAuth } from "../lib/auth/guard.js";
 
-const DENISE_PHONE = process.env.DENISE_WHATSAPP_PHONE || "5512981294546";
+// Destino do encaminhamento: variável DENISE_WHATSAPP_PHONE (Vercel, Sensitive). Sem padrão no código.
+const denisePhone = () => process.env.DENISE_WHATSAPP_PHONE || "";
 const GRAPH_VERSION = "v19.0"; // mantém a mesma versão já usada por api/send.js
 const TRANSIENT_META_CODES = new Set([1, 2, 4, 17, 131000]);
 const forwardingNow = new Set();
@@ -219,7 +220,7 @@ async function sendUploadedMedia(mediaId, media, caption, phoneNumberId, accessT
   const payload = {
     messaging_product: "whatsapp",
     recipient_type: "individual",
-    to: DENISE_PHONE,
+    to: denisePhone(),
     type,
     [type]: mediaPayload,
   };
@@ -246,7 +247,7 @@ async function handler(req, res) {
 
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  if (!phoneNumberId || !accessToken) {
+  if (!phoneNumberId || !accessToken || !denisePhone()) {
     return res.status(500).json({ error: "Configuração do WhatsApp ausente no servidor." });
   }
 

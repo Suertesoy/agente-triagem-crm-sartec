@@ -21,10 +21,6 @@ test("nenhum telefone de celular com aparência de real no repositório", () => 
   const offenders = [];
   for (const f of files) {
     if (/\.(png|jpe?g|gif|ico|webp|pdf|woff2?|lock)$/i.test(f) || f === "package-lock.json" || f === "tests/no-real-pii.test.js") continue;
-    // EXCEÇÃO CONHECIDA (a remover): número de uma funcionária como padrão de DENISE_WHATSAPP_PHONE. Em produção a variável não
-    // está definida, então remover o padrão interromperia o encaminhamento de mídia. Plano: definir a variável na Vercel (exige
-    // autorização) e, depois, apagar o padrão e esta exceção.
-    if (f === "api/forward-media.js") continue;
     let txt; try { txt = fs.readFileSync(path.join(ROOT, f), "utf8"); } catch { continue; }
     for (const m of txt.matchAll(/(?<!\d)55\d{2}9(\d{8})(?!\d)/g)) {
       if (!/(\d)\1\1/.test(m[1])) offenders.push(`${f}: ${m[0].slice(0, 4)}*****${m[0].slice(-3)}`);
