@@ -132,6 +132,16 @@ describe("B2 — fidelidade × regras comerciais", () => {
     assert.equal(app.schoolList.excludedItems.length, 2);
     assert.deepEqual(ex.items.filter((x) => x.categoria !== "material").map((x) => x.categoria), ["estojo", "mochila"]);
   });
+  test("conjunto possivelmente indivisível: pendência de confirmação, e os materiais contidos seguem na cotação", async () => {
+    const ex = await run(listClient(listResp(listInput({ itens: [
+      it("Kit de pintura", "1", "", "ativo", "", { categoria: "conjunto", duvida: "não está claro se o kit é vendido fechado" }),
+      it("Tinta guache", "6", "", "ativo", "", { grupo: "Kit de pintura" }), it("Pincel", "2", "", "ativo", "", { grupo: "Kit de pintura" }),
+    ] }))), [file()], "");
+    const r = applyCommercialPolicy(ex);
+    assert.ok(r.aConfirmar.some((x) => x.item.produto === "Kit de pintura" && x.motivo === "ambiguidade"), "a dúvida do conjunto vira pendência");
+    assert.ok(r.cotacao.some((x) => x.produto === "Tinta guache") && r.cotacao.some((x) => x.produto === "Pincel"), "materiais contidos seguem na cotação");
+    assert.ok(buildListApplication(ex).schoolList.pendingConfirmation.some((x) => /Kit de pintura/.test(x)));
+  });
   test("política comercial: mochila/estojo FORA da cotação automática, identificados com quantidade, descrição original e motivo", async () => {
     const ex = await run(listClient(listResp(listInput({ itens: [it("Mochila", "1", "azul com rodinhas", "ativo", "", { categoria: "mochila" }), it("Estojo", "2", "duplo", "ativo", "", { categoria: "estojo" }), it("Caderno", "2")] }))), [file()], "");
     assert.deepEqual(getCommercialPolicy({}).categoriasForaDaCotacao, ["mochila", "estojo"], "padrão confirmado");
