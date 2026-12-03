@@ -1,0 +1,53 @@
+# Robustez do agente de triagem — entrega 1 (estabilidade): A1, B1, A2 + endurecimento (02/12/2026)
+
+Origem: casos Isabelle Coiado (lock indisponível, mensagens perdidas) e Priscila Aurelio (`max_tokens`, `sem_decisao`).
+Base: `main` em `1814527` (inclui a PR #10 — falha de template). **Não publicada.** Esta entrega NÃO contém a nova leitura de listas
+escolares (B2), que vai numa segunda entrega (`docs/listas-escolares-b2-2026-12-02.md`).
+
+## O que a entrega contém
+
+| Etapa | Problema | Correção |
+|---|---|---|
+| A1 | mensagem só era gravada sob o lock; lock indisponível = mensagem perdida + "erro técnico" | recebimento **durável** (`lib/inbox.js`): gravação atômica antes de processar e de confirmar à Meta; posse por mensagem; dedupe por `wamid`; retomada pelo cron |
+| B1 | `MAX_OUTPUT_TOKENS=2048`; decisão cortada aceita; retry sem limite | 4096; `stop_reason=max_tokens` e schema incompleto nunca valem; 1 retry com `tool_choice` forçado dentro de um orçamento |
+| A2 | IA e extração dentro do lock; PJ sem agrupamento; mídia não marcada como pendente | nenhuma chamada de IA sob o lock (V2); PJ ~3 s de debounce; mídia pendente adia o turno; resultado em geração é descartado se ficou obsoleto |
+| Endurecimento | (pedidos da revisão) | ver abaixo |
+
+## Endurecimento pós-revisão
+
+**Mensagens que esgotam as tentativas (6) — recuperáveis, vinculadas e VISÍVEIS**
+- O payload fica preservado (7 dias) em `sartec:inbox:msg:<wamid>`, vinculado ao telefone (`sartec:inbox:phone:<telefone>`), e entra em `sartec:inbox:dead`.
+- `GET /api/inbox` (alertas) e `GET /api/inbox?phone=` (conteúdo); `POST /api/inbox {action:"retry", id}` reabre e incorpora a mensagem **agora**.
+- `/api/queue` devolve `inboxAlerts`; `/api/conversation` devolve `inboxPending`.
+- Painel: **banner** de pendência de processamento (some com a conversa aberta, para não cobrir o cabeçalho no celular), **faixa dentro da conversa** com o conteúdo e o botão "Reprocessar", e, para contato **sem conversa aberta**, o conteúdo no próprio banner. Texto e cor próprios — **não se confunde com falha de entrega de template** (PR #10; testado: `templateFailureActive` segue independente).
+- Só alerta o que exige atenção: esgotada ou pendente há mais de 120 s (processamento normal não gera aviso).
+
+**Atomicidade e idempotência**
+- Persistência inicial e conclusão são **uma operação Lua** cada (payload + pendentes + índices por telefone), sem SADDs soltos: uma queda no meio não deixa mensagem fora da varredura.
+- A resposta é gravada no histórico **antes** do envio. Uma retomada/reentrega de mensagem **já respondida** não reprocessa (`inboundAlreadyAnswered`), e o sweep não gera turno sem mensagem pendente do cliente (`nothing_to_answer`).
+- Janelas de interrupção (política: **no máximo uma resposta**):
+  - queda **depois do envio**, antes de gravar a conclusão ⇒ nenhuma segunda resposta (testado com falha injetada na conclusão + reentrega + cron);
+  - queda **antes do envio** (resposta já gravada, ainda não enviada) ⇒ a resposta **não é reenviada** (não há como distinguir de "enviada sem vínculo do ID Meta" sem consultar a Meta). **Risco residual**, anterior a esta entrega.
+
+## Execução serverless (Vercel, `maxDuration` 60 s)
+- `lib/deadline.js`: **um prazo por invocação** (52 s) para `api/webhook.js` e `api/agent-burst-sweep.js` (a segunda passada do sweep, em t=30 s, só abre o que cabe). Cada chamada ao modelo limita o próprio timeout ao que resta; sem tempo útil (<6 s) não chama; o **retry** só começa com ≥15 s; a revisão de resposta idem; o fechamento inline do debounce só começa com ≥20 s.
+- O orçamento de 40 s (`TURN_LIMITS.maxTotalMs`) continua valendo **por turno** (decisão + retry + revisões), e agora é limitado também pelo prazo da invocação. Ao esgotar, **nada é aplicado nem enviado**: o turno fica pendente e o cron refaz (`BurstSweep … tentativa n/3`).
+- Testado: instância encerrada **durante o debounce** ⇒ a mensagem está gravada e o cron responde **uma vez**; **durante a chamada ao modelo** ⇒ nada aplicado/enviado, o cron refaz e responde **uma vez**; prazo esgotado no sweep ⇒ a próxima invocação responde uma vez.
+- `api/inbox.js` com `maxDuration` 60 (pode processar uma mensagem).
+- Latência medida do debounce de PJ: **3.031 ms** (modelo instantâneo no teste); PF inalterado (15 s de pausa + cron).
+
+## Flags em produção (02/12/2026)
+As variáveis de comportamento da Vercel são do tipo **Sensitive** (não legíveis). Evidência: logs `[AgentV2]` em produção (V2 **ligado**, modelo `claude-haiku-5-5`); nenhum trace `briefing_silencioso` nos 96 turnos retidos (briefing silencioso **desligado**, como decidido em 01/12). Não definidas (valores padrão): `AGENT_V2_MAX_OUTPUT_TOKENS` (=4096), `AGENT_BURST_PJ_QUIET_MS` (=3000), `AGENT_BURST_PJ_MAX_MS` (=20000), `AGENT_BURST_INLINE_MAX_MS`, `INBOX_*`, `AGENT_V2_EFFORT` (=low), `AGENT_BURST_*`.
+Os caminhos **legado** (V2 desligada) e **briefing silencioso** continuam chamando a IA sob o lock: ao subir, o webhook agora registra `[Config] ⚠️ …` se algum deles estiver ligado.
+
+## Recuperação dos atendimentos anteriores (somente dry-run)
+`scripts/recover-lost-inbound.mjs` (sem modo de aplicação) e `docs/recuperacao-dry-run-2026-12-02.json`:
+- **Isabelle**: 1 nota interna (capacidade 15 L/7 kg), horário original `2026-12-02T18:45:06.773Z`, origem = log da requisição `qg4pw-…`; mais 1 **opcional** ("50 uni", reenviada pelo cliente às 18:48). Notas internas: não alteram janela, não viram turno, não vão ao cliente.
+- **2 PDFs** (01/12): entradas de documento com `mediaStorageKey` no R2 (`media/5512982231239/202612/1946182929697656.pdf` e `…/3436701309835765.pdf`), horários `16:41:25.566Z` e `16:47:56.565Z`, sem `metaMessageId` (não consta nos logs). O upload foi confirmado nos logs; o HEAD no R2 não pôde ser feito aqui (credenciais R2 são Sensitive) e deve ser feito na aplicação.
+- **Kit Costura**: não recuperar (URL de divulgação), sem justificativa operacional.
+
+## Testes
+Entrega 1: 1.063 testes, 1.062 passam; falha restante = `v212-refinamentos` (preexistente: o teste procura `"\n}\n"` no painel e não casa com CRLF no Windows). Novos: A1 14 + 11, B1 19, A2 11, serverless 8. `check:crm-foundation` passa.
+
+## Estratégia de publicação
+A entrega 1 contém **somente** A1, B1, A2 e o endurecimento: nenhum arquivo, import ou teste referencia a leitura de listas (verificado). Depende só da `main` atual. O B2 está em `entrega/2-listas`, que é exatamente esta entrega + o diff do B2 (verificado). Ordem recomendada: **publicar a entrega 1 → observar → publicar a entrega 2**.
