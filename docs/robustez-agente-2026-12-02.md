@@ -49,5 +49,19 @@ Os caminhos **legado** (V2 desligada) e **briefing silencioso** continuam chaman
 ## Testes
 Entrega 1: 1.067 testes, todos passam na rodada final (intermitente, preexistente: `v212-refinamentos` (preexistente: o teste procura `"\n}\n"` no painel e não casa com CRLF no Windows). Novos: A1 14 + 11, B1 19, A2 11, serverless 8. `check:crm-foundation` passa.
 
+## Risco residual: resposta registrada no histórico, instância interrompida antes do envio à Meta
+**Situação.** A resposta é gravada no histórico (sem `metaMessageId`) e só depois enviada; o ID da Meta é ligado à mensagem depois. Se a instância cair entre a gravação e o envio, a resposta **existe no CRM e nunca chegou ao cliente**. Uma retomada não a reenvia (política: no máximo uma vez), porque "gravada e não enviada" é indistinguível de "enviada, ID não vinculado" sem consultar a Meta.
+
+**Como o CRM a representa hoje (verificado em `formatDeliveryStatus`, `painel/index.html`).** Sem `deliveryStatus` e sem `metaMessageId` o painel **não mostra selo algum** — nunca "✓ Enviado", "Entregue" ou "Lida". O balão aparece, porém, sem indicação de que o envio não foi confirmado; o atendente pode supor que chegou. **Falha de envio explícita** (Meta responde erro) já gera o evento `message_send_failed`.
+
+**Proposta (não implementada nesta entrega, sem regressão crítica):**
+1. **Selo "⚠️ Envio não confirmado"** para mensagem do assistente sem `metaMessageId`/`deliveryStatus` com mais de ~2 min (só visual, sem mudar dado).
+2. **Marcador de envio** `pendente → enviando → enviado` gravado junto da resposta: o cron reenvia **só** "pendente" (nunca chegou a tentar); "enviando" antigo = **incerto** → alerta ao atendente, **sem reenvio automático**.
+3. Contador/alerta de respostas incertas no heartbeat do sweep.
+
+## Retenção de 7 dias
+- Mensagem **em tentativa** só vive minutos (esgota em ≤6 tentativas), então nunca chega a 7 dias pendente.
+- Mensagem **esgotada** teria expirado em 7 dias **sem aviso**: corrigido nesta entrega — fica **90 dias** (mesma retenção da sessão), continua no alerta do painel e, se expirar mesmo assim, o log registra `[Inbox] ⚠️ mensagem esgotada EXPIROU sem ser tratada`. O marcador de "concluída" (dedupe) segue em 7 dias (janela de reentrega da Meta).
+
 ## Estratégia de publicação
 A entrega 1 contém **somente** A1, B1, A2 e o endurecimento: nenhum arquivo, import ou teste referencia a leitura de listas (verificado). Depende só da `main` atual. O B2 está em `entrega/2-listas`, que é exatamente esta entrega + o diff do B2 (verificado). Ordem recomendada: **publicar a entrega 1 → observar → publicar a entrega 2**.
