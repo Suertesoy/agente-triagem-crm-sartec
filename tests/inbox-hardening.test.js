@@ -99,6 +99,12 @@ describe("A1 — mensagens que esgotam as tentativas ficam recuperáveis e VISÍ
     assert.equal(conv._body.inboxPending[0].conteudo.texto, "mensagem fictícia importante");
     assert.equal(conv._body.templateFailureActive, false);
   });
+  test("telefone SEM sessão (primeira mensagem perdida): o alerta leva o conteúdo, sem depender de abrir uma conversa", async () => {
+    await exhaust("w.nosession", "5519960000099", "Preciso de caixas organizadoras, 50 unidades");
+    const [a] = await listInboxAlerts(rawClient);
+    assert.equal(a.semSessao, true);
+    assert.deepEqual(a.amostra, ["Preciso de caixas organizadoras, 50 unidades"]);
+  });
   test("API /api/inbox exige login; GET lista; POST retry reabre e INCORPORA a mensagem ao atendimento", async () => {
     assert.equal((await invoke(inboxHandler, { method: "GET", headers: {}, query: {} }))._status, 401);
     await forceSetSession(PHONE, (s) => Object.assign(s, { clientType: "pj", status: "ativo", handoffDone: true, history: [] }));
