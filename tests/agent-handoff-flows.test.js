@@ -335,15 +335,24 @@ describe("persistência falha → nenhuma promessa falsa", () => {
     assert.doesNotMatch(sent[0], /Recebemos sua solicitação/);
   });
 
-  test("lock da sessão indisponível: resposta neutra (antes: 'Nossa equipe vai te atender em breve' sem nada gravado)", async () => {
+  test("lock da sessão indisponível: sem erro técnico ao cliente; mensagem preservada e retomada depois (A1)", async () => {
+    process.env.INBOX_INLINE_RETRY_MS = "5";
+    process.env.INBOX_RECOVERY_MIN_AGE_MS = "0";
     const phone = "+5512970000014";
     await startPf(phone, "pf3");
     await rawClient.set(`lock:sartec:${phone}`, "outro-processo", "EX", 30); // lock preso por outro processo
     const r = await sendText(phone, "Quero falar com um atendente", { msgId: "lk_1" });
-    const sent = texts(r.calls);
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0], neutralErrorReply());
-    assert.doesNotMatch(sent[0], /equipe vai te atender/);
+    assert.deepEqual(texts(r.calls), [], "nada de aviso de problema técnico nem promessa");
+    assert.ok(await rawClient.get("sartec:inbox:msg:lk_1"), "mensagem preservada no recebimento durável");
+    assert.notEqual((await getSession(phone))?.handoffReason, "erro_tecnico");
+    // O lock volta; a varredura retoma e a conversa segue o fluxo normal (pedido de humano → encaminha).
+    await rawClient.del(`lock:sartec:${phone}`);
+    await callBurstSweep();
+    assert.equal(await rawClient.get("sartec:inbox:msg:lk_1"), null, "pendência concluída");
+    assert.ok(await rawClient.get("sartec:inbox:done:lk_1"));
+    const card = await queueEntry(phone);
+    assert.equal(card.status, "aguardando_humano");
+    assert.equal(card.handoffReason, "pedido_humano");
   });
 });
 

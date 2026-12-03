@@ -15,6 +15,7 @@ import Redis from "ioredis";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { uploadMedia, getMediaUrl, downloadMedia as downloadStoredMedia } from "./_lib/media-storage.js";
 import { withSessionLock } from "../lib/redis-lock.js";
+import { receiveInboundDurably, DeferredProcessingError, isLockTimeout } from "../lib/inbox.js";
 import { scheduleBurst, clearBurst, extendBurstForIncomingMedia } from "../lib/agent-burst.js";
 import { panelOf } from "../lib/panel.js";
 import { readRawBody, RawBodyError, verifyMetaSignature } from "../lib/auth/webhook-signature.js";
@@ -591,6 +592,9 @@ async function commitHandoff(phone, session, info = {}) {
  */
 async function recoverFromAgentError(phone, err, { reason = "erro_tecnico", replyText = null, note = null, trigger = "agent_error" } = {}) {
   console.error(`[Recover] ⚠️ ${trigger}: ${err?.message}`);
+  // A1: lock/Redis temporariamente indisponível não é erro do atendimento: não encaminha como "erro
+  // técnico" nem avisa o cliente. A mensagem já está gravada no recebimento durável e será retomada.
+  if (isLockTimeout(err)) throw new DeferredProcessingError(err);
   try {
     return await withSessionLock(getRedis(), phone, async () => {
       const session = await loadSession(phone);
@@ -608,6 +612,7 @@ async function recoverFromAgentError(phone, err, { reason = "erro_tecnico", repl
       return await commitHandoff(phone, session, { reason, trigger, replyText });
     });
   } catch (recoverErr) {
+    if (isLockTimeout(recoverErr)) throw new DeferredProcessingError(recoverErr);
     console.error(`[Recover] ❌ encaminhamento de emergência não persistiu: ${recoverErr.message}`);
     return outgoingReply(neutralErrorReply(), null);
   }
@@ -983,6 +988,23 @@ function generateCardTitle(session) {
 }
 
 function addMessage(session, role, content, meta = {}) {
+  // A1: a mesma mensagem do cliente (mesmo wamid) nunca entra duas vezes no histórico — uma retomada
+  // do processamento (inbox) ou uma reentrega da Meta só completa o que faltava (ex.: a mídia).
+  if (role === "user" && meta.metaMessageId && Array.isArray(session.history)) {
+    const existingIdx = session.history.findIndex((m) => m.role === "user" && m.metaMessageId === meta.metaMessageId);
+    if (existingIdx >= 0) {
+      const ex = session.history[existingIdx];
+      if (!ex.mediaStorageKey && meta.mediaStorageKey) {
+        ex.mediaStorageKey = meta.mediaStorageKey;
+        if (meta.mediaStorageProvider) ex.mediaStorageProvider = meta.mediaStorageProvider;
+        if (meta.mediaSize) ex.mediaSize = meta.mediaSize;
+        if (meta.mediaMimeType) ex.mediaMimeType = meta.mediaMimeType;
+        delete ex.mediaStorageFailed;
+      }
+      if (!ex.transcription && meta.transcription) ex.transcription = meta.transcription;
+      return { historyIndex: existingIdx, createdAt: ex.createdAt, duplicate: true };
+    }
+  }
   // Strip multipart content array to plain caption text to avoid storing base64 twice.
   // Binary data lives exclusively in mediaData (legacy) or mediaStorageKey (R2);
   // getMessages() rebuilds the multipart structure for Claude on the fly.
@@ -3364,25 +3386,9 @@ function handleVerification(req, res) {
   return res.status(403).json({ error: "Forbidden" });
 }
 
-async function handleIncomingMessage(req, res, body = req.body) {
-
-  if (body?.object !== "whatsapp_business_account") {
-    return res.status(200).send("EVENT_RECEIVED");
-  }
-
-  try {
-    for (const entry of body.entry ?? []) {
-      for (const change of entry.changes ?? []) {
-        const value = change.value;
-
-        for (const s of value?.statuses ?? []) {
-          await handleDeliveryStatus(s);
-          await handlePostSaleDeliveryStatus(s);
-        }
-
-        if (!value?.messages?.length) continue;
-
-        for (const message of value.messages) {
+// Processa UMA mensagem recebida (texto, mídia, botão, reação…). Idempotente: o registro durável de
+// recebimento (lib/inbox.js) pode chamá-la de novo depois de uma interrupção.
+async function processInboundMessage(message, value) {
           const from = message.from;
           const type = message.type;
           const name = value.contacts?.find((c) => c.wa_id === from)?.profile?.name ?? "—";
@@ -3606,7 +3612,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             });
 
             if (audioReply) await dispatchAgentReply(from, audioReply);
-            continue;
+            return;
           }
 
           // ── IMAGEM — baixa, sobe para R2 e envia para Claude ─
@@ -3636,7 +3642,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
               });
               if (_imgFallback) await dispatchAgentReply(from, _imgFallback);
             }
-            continue;
+            return;
           }
 
           // ── PDF — sobe para R2 e envia para Claude processar ─
@@ -3668,7 +3674,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
               });
               if (_pdfFallback) await dispatchAgentReply(from, _pdfFallback);
             }
-            continue;
+            return;
           }
 
           // ── OUTROS DOCUMENTOS (Word, zip, etc.) ──────────────
@@ -3777,7 +3783,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             } catch (_e) {
               if (_e.message === "STOP_FLOW") {
                 if (_docReply) await dispatchAgentReply(from, _docReply);
-                continue;
+                return;
               }
               console.error("[Doc/window] ❌", _e.message);
               // Falha real (lock/Redis): registra o encaminhamento ANTES de prometer a equipe.
@@ -3787,7 +3793,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
               });
               if (_docFallback) await dispatchAgentReply(from, _docFallback);
             }
-            continue;
+            return;
           }
 
           // ── BOTÃO — clique em Quick Reply de um template (ex.: retomar_atendimento) ──
@@ -3872,7 +3878,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             }
 
             if (buttonReply) await dispatchAgentReply(from, buttonReply);
-            continue;
+            return;
           }
 
           // ── REPLY BUTTON PF/PJ — mensagem interativa da Cloud API ─────
@@ -3930,7 +3936,7 @@ async function handleIncomingMessage(req, res, body = req.body) {
             }
 
             if (reply) await sendTextMessage(from, reply);
-            continue;
+            return;
           }
 
           // ── TEXTO ─────────────────────────────────────────────
@@ -3965,11 +3971,11 @@ async function handleIncomingMessage(req, res, body = req.body) {
 
             if (reply === null) {
               console.log("[Agente] 🔇 Silêncio pós-handoff");
-              continue;
+              return;
             }
 
             await dispatchAgentReply(from, reply);
-            continue;
+            return;
           }
 
           // ── REACTION — reação do cliente a mensagem da Sartec ─
@@ -4005,10 +4011,64 @@ async function handleIncomingMessage(req, res, body = req.body) {
                 });
               } catch (_rxnErr) { console.error(`[reaction] erro ${_rxnErr.message}`); }
             }
-            continue;
+            return;
           }
 
           console.log(`[Msg] Tipo ignorado: ${type}`);
+}
+
+// A1: recebimento durável — grava o payload ANTES de processar e de confirmar à Meta; processa com posse
+// própria; reentregas só são descartadas depois da conclusão registrada (lib/inbox.js).
+// → "not_recorded" quando nada pôde ser gravado (o webhook responde erro e a Meta reentrega).
+// Esperas entre as retomadas imediatas quando o lock está ocupado (a varredura do cron cobre o resto).
+function inboxInlineRetryDelays() {
+  const raw = process.env.INBOX_INLINE_RETRY_MS;
+  if (raw !== undefined) return raw.split(",").map((v) => Number(v)).filter((v) => Number.isFinite(v) && v >= 0);
+  return [1500, 3500];
+}
+
+async function receiveMessageDurably(message, value, name) {
+  const id = message?.id;
+  if (!id) { await processInboundMessage(message, value); return "processed"; } // sem wamid: comportamento anterior
+  try {
+    const r = await receiveInboundDurably(getRedis(), { id, from: message.from, name, message }, () => processInboundMessage(message, value), { retryDelaysMs: inboxInlineRetryDelays() });
+    if (r.status === "duplicate") console.log(`[Inbox] ⏭ reentrega ignorada — já concluída ${String(id).slice(-10)}`);
+    return r.status;
+  } catch (err) {
+    console.error(`[Inbox] ❌ recebimento não gravado (${String(id).slice(-10)}): ${err?.message}`);
+    return "not_recorded";
+  }
+}
+
+/** Retomada (varredura do cron): reprocessa um registro pendente do recebimento durável. */
+export function processRecoveredInbound(rec) {
+  const value = { contacts: [{ wa_id: rec.from, profile: { name: rec.name && rec.name !== "—" ? rec.name : undefined } }] };
+  return processInboundMessage(rec.message, value);
+}
+
+async function handleIncomingMessage(req, res, body = req.body) {
+
+  if (body?.object !== "whatsapp_business_account") {
+    return res.status(200).send("EVENT_RECEIVED");
+  }
+
+  try {
+    for (const entry of body.entry ?? []) {
+      for (const change of entry.changes ?? []) {
+        const value = change.value;
+
+        for (const s of value?.statuses ?? []) {
+          await handleDeliveryStatus(s);
+          await handlePostSaleDeliveryStatus(s);
+        }
+
+        if (!value?.messages?.length) continue;
+
+        for (const message of value.messages) {
+          const _from = message.from;
+          const _name = value.contacts?.find((c) => c.wa_id === _from)?.profile?.name ?? "—";
+          const _outcome = await receiveMessageDurably(message, value, _name);
+          if (_outcome === "not_recorded") return res.status(500).json({ error: "recebimento não gravado" });
         }
       }
     }

@@ -50,7 +50,9 @@ import {
   planConversationalTurnV2,
   applyConversationalTurnV2,
   loadPendingTurnMediaV2,
+  processRecoveredInbound,
 } from "./webhook.js";
+import { listRecoverableInbound, resumeInbound } from "../lib/inbox.js";
 import { isConversationalV2Enabled } from "../lib/agent/v2/config.js";
 import { ownershipFingerprint, deriveAttendanceState, publicReplyAllowed } from "../lib/agent/v2/attendance.js";
 import { applyAiInitialColor } from "../lib/agent/card-color.js";
@@ -305,8 +307,33 @@ function passGapMs() {
   return Number.isFinite(v) && v >= 0 ? v : 30000;
 }
 
+/**
+ * A1: retoma mensagens recebidas (gravadas no recebimento durável) cujo processamento foi interrompido
+ * ou adiado (lock/Redis indisponível, função encerrada). Só mexe em registros sem posse ativa.
+ */
+export async function recoverInboundMessages(redis, { now = Date.now(), olderThanMs = Number(process.env.INBOX_RECOVERY_MIN_AGE_MS ?? 20000) } = {}) {
+  const out = { resumed: 0, still_failing: 0, duplicates: 0, busy: 0 };
+  const recs = await listRecoverableInbound(redis, { olderThanMs, now });
+  for (const rec of recs) {
+    try {
+      const r = await resumeInbound(redis, rec, () => processRecoveredInbound(rec));
+      if (r.status === "processed") out.resumed++;
+      else if (r.status === "duplicate") out.duplicates++;
+      else if (r.status === "in_progress") out.busy++;
+      else out.still_failing++;
+    } catch (err) {
+      out.still_failing++;
+      console.error(`[Inbox] ⚠️ retomada ${String(rec.id).slice(-8)}: ${err.message}`);
+    }
+  }
+  return out;
+}
+
 async function runPass(redis) {
   const now = Date.now();
+  let inbox = { resumed: 0, still_failing: 0, duplicates: 0, busy: 0 };
+  try { inbox = await recoverInboundMessages(redis, { now }); }
+  catch (err) { console.error(`[Inbox] ⚠️ varredura de recebimento: ${err.message}`); }
   const phones = await getPendingBurstPhones(redis);
 
   const counts = { processed: 0, skipped: 0, orphans: 0, stale: 0, retried: 0, discarded: 0 };
@@ -336,7 +363,7 @@ async function runPass(redis) {
   try {
     await redis.set(
       SWEEP_HEARTBEAT_KEY,
-      JSON.stringify({ at: now, pending: phones.length, ...counts, errors: errors.length, triageMarked }),
+      JSON.stringify({ at: now, pending: phones.length, ...counts, errors: errors.length, triageMarked, inbox }),
       "EX", 86400
     );
   } catch (err) {
@@ -346,7 +373,8 @@ async function runPass(redis) {
   console.log(
     `[BurstSweep] ✅ pendentes=${phones.length} processados=${counts.processed} adiados=${counts.skipped}` +
     ` órfãos=${counts.orphans} atrasados=${counts.stale} novas_tentativas=${counts.retried}` +
-    ` descartados=${counts.discarded} erros=${errors.length} triagem_marcada=${triageMarked}`
+    ` descartados=${counts.discarded} erros=${errors.length} triagem_marcada=${triageMarked}` +
+    ` inbox_retomadas=${inbox.resumed} inbox_falhando=${inbox.still_failing}`
   );
   return { pending: phones.length, ...counts, errors, triageMarked };
 }
