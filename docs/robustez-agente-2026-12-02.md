@@ -47,7 +47,7 @@ Os caminhos **legado** (V2 desligada) e **briefing silencioso** continuam chaman
 - **Kit Costura**: não recuperar (URL de divulgação), sem justificativa operacional.
 
 ## Testes
-Entrega 1: 1.063 testes, 1.062 passam; falha restante = `v212-refinamentos` (preexistente: o teste procura `"\n}\n"` no painel e não casa com CRLF no Windows). Novos: A1 14 + 11, B1 19, A2 11, serverless 8. `check:crm-foundation` passa.
+Entrega 1: 1.067 testes, todos passam na rodada final (intermitente, preexistente: `v212-refinamentos` (preexistente: o teste procura `"\n}\n"` no painel e não casa com CRLF no Windows). Novos: A1 14 + 11, B1 19, A2 11, serverless 8. `check:crm-foundation` passa.
 
 ## Estratégia de publicação
 A entrega 1 contém **somente** A1, B1, A2 e o endurecimento: nenhum arquivo, import ou teste referencia a leitura de listas (verificado). Depende só da `main` atual. O B2 está em `entrega/2-listas`, que é exatamente esta entrega + o diff do B2 (verificado). Ordem recomendada: **publicar a entrega 1 → observar → publicar a entrega 2**.
