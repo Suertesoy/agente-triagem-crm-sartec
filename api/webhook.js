@@ -1766,6 +1766,17 @@ function _sslParseLooseItemLines(block) {
   return items.map((i) => (i.details.length ? `${i.text} — ${i.details.join("; ")}` : i.text));
 }
 
+// Cidade informada no site ("*Cidade:* X"), sempre no cabeçalho da mensagem,
+// antes do primeiro bloco "*Lista N*". Texto livre do cliente: sem caracteres
+// de controle, limitado a 80 caracteres. Ausente (formato antigo) → null.
+function extractSiteCity(text) {
+  const head = String(text || "").split(/(?=\*Lista\s+\d+[^\n*]*\*)/i)[0];
+  const m = head.match(/^[ \t]*\*?Cidade\*?[ \t]*:\*?[ \t]*([^\n]*)/im);
+  if (!m) return null;
+  const city = m[1].replace(/[\u0000-\u001f\u007f]/g, " ").replace(/^\*+|\*+$/g, "").replace(/\s+/g, " ").trim().substring(0, 80);
+  return city || null;
+}
+
 /**
  * Extração determinística (sem IA) de uma mensagem [SITE_LISTA_ESCOLAR].
  * O formato já é estruturado pelo próprio site, então regex é confiável aqui
@@ -1820,6 +1831,7 @@ function extractSchoolListFromSiteText(text) {
     studentName,
     school,
     grade,
+    city:       extractSiteCity(text),
     items:      allItems,
     notes:      notesParts.length ? notesParts.join(" | ").substring(0, 600) : null,
     confidence: "high",
@@ -1912,6 +1924,7 @@ function mergeSchoolListData(prev, incoming) {
     studentName: incoming.studentName || prev.studentName || null,
     school:      incoming.school      || prev.school      || null,
     grade:       incoming.grade       || prev.grade        || null,
+    city:        incoming.city        || prev.city         || null,
     items:       (incoming.items && incoming.items.length > 0) ? incoming.items : (prev.items || []),
     notes:       incoming.notes && incoming.notes !== prev.notes
                    ? [prev.notes, incoming.notes].filter(Boolean).join(" | ").substring(0, 600)
