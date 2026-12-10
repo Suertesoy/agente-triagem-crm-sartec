@@ -564,7 +564,7 @@ function panelFn(name) {
   return PANEL.slice(i, PANEL.indexOf("\n}\n", i) + 2);
 }
 const parseSiteSchoolList = new Function(
-  ["_sslField", "_sslParseItems", "_sslSplitItemObs", "_sslParseLooseItems", "parseSiteSchoolList"].map(panelFn).join("\n") + "\nreturn parseSiteSchoolList;",
+  ["_sslCity", "_sslField", "_sslParseItems", "_sslSplitItemObs", "_sslParseLooseItems", "parseSiteSchoolList"].map(panelFn).join("\n") + "\nreturn parseSiteSchoolList;",
 )();
 
 describe("lista escolar do site", () => {

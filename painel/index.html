@@ -2774,6 +2774,9 @@
     .org-field-full { grid-column: 1 / -1; }
     .org-field-lbl { font-weight: 700; color: #333; white-space: nowrap; font-size: .8rem; flex-shrink: 0; }
     .org-field-val { color: #444; }
+    /* Cidade é texto livre (até 80 caracteres, possivelmente sem espaço): quebra em qualquer ponto em vez de estourar a tela */
+    .cidade-val { overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%; }
+    .org-field.cidade-field { min-width: 0; }
 
     /* Tabela de itens editável */
     .org-tbl { width: 100%; border-collapse: collapse; font-size: .84rem; margin-bottom: 10px; }
@@ -10422,6 +10425,9 @@ function renderSchoolListSection(prefix, schoolList) {
     '<div class="form-row full" style="margin-top:4px;border-top:1px solid var(--border-light,#e5e7eb);padding-top:10px;">' +
     '<label style="font-weight:700;">📋 Lista escolar transcrita</label>' +
     rows.map(([lbl, val]) => `<div style="font-size:.84rem;margin-top:2px;"><strong>${lbl}:</strong> ${esc(val)}</div>`).join("") +
+    (schoolList.city
+      ? `<div class="cidade-val" style="font-size:.84rem;margin-top:2px;"><strong>Cidade:</strong> ${esc(schoolList.city)}</div>`
+      : `<div class="cidade-val" style="font-size:.84rem;margin-top:2px;"><strong>Cidade:</strong> <em>Cidade não informada</em></div>`) +
     `<div style="font-size:.84rem;margin-top:6px;"><strong>Itens da cotação (${items.length}):</strong>${itemsHtml}</div>` +
     excludedHtml + confirmHtml +
     (schoolList.notes ? `<div style="font-size:.84rem;margin-top:6px;"><strong>Observações:</strong> ${esc(schoolList.notes)}</div>` : "") +
@@ -16382,6 +16388,16 @@ function _esc(s) {
   return String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
 
+// ── Cidade informada pelo site ("*Cidade:* X"): só no cabeçalho, antes da 1ª lista.
+// Texto livre do cliente — o chamador sempre escapa na exibição. Vazio = não informada.
+function _sslCity(content) {
+  const head = String(content || "").split(/(?=\*Lista\s+\d+[^\n*]*\*)/i)[0];
+  const m = head.match(/^[ \t]*\*?Cidade\*?[ \t]*:\*?[ \t]*([^\n]*)/im);
+  if (!m) return "";
+  return m[1].replace(/[\u0000-\u001f\u007f]/g, " ").replace(/^\*+|\*+$/g, "").replace(/\s+/g, " ").trim().substring(0, 80);
+}
+const _CIDADE_NAO_INFORMADA = "Cidade não informada";
+
 // ── Extrai campo "Campo: valor" ou "*Campo:* valor" (markdown-tolerante) ────
 function _sslField(block, fieldName) {
   const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -16471,7 +16487,7 @@ function _sslParseLooseItems(block) {
 
 // ── Parser da mensagem do site ───────────────────────────────────────────────
 function parseSiteSchoolList(content) {
-  const result = { clientName: "", whatsapp: "", lists: [] };
+  const result = { clientName: "", whatsapp: "", city: _sslCity(content), lists: [] };
 
   const nameM1 = content.match(/[Ss]ou\s+\*([^*]+)\*/);
   const nameM2 = content.match(/\*?[Cc]liente:\*?\s*([^\n*]+)/);
@@ -16557,7 +16573,8 @@ function parseSchoolListsFromConversation(messages) {
         notes: lst.obsCorModelo || "",
         budgetCriteria: lst.prefOrcamento || "",
         clientName: parsed.clientName || "",
-        whatsapp: parsed.whatsapp || ""
+        whatsapp: parsed.whatsapp || "",
+        city: parsed.city || ""
       });
     });
   });
@@ -16890,6 +16907,7 @@ function openSchoolListOrganize(content, msg) {
       '<div class="org-fields-grid">' +
       (parsed.clientName ? '<div class="org-field"><span class="org-field-lbl">Cliente:</span><span class="org-field-val">' + _esc(parsed.clientName) + "</span></div>" : "") +
       (parsed.whatsapp   ? '<div class="org-field"><span class="org-field-lbl">WhatsApp:</span><span class="org-field-val">' + _esc(parsed.whatsapp) + "</span></div>" : "") +
+      '<div class="org-field cidade-field"><span class="org-field-lbl">Cidade:</span><span class="org-field-val cidade-val">' + (parsed.city ? _esc(parsed.city) : '<em>' + _CIDADE_NAO_INFORMADA + '</em>') + "</span></div>" +
       (alunoLabel        ? '<div class="org-field"><span class="org-field-lbl">Aluno/Lista:</span><span class="org-field-val">' + _esc(alunoLabel) + "</span></div>" : "") +
       (lst.escola    ? '<div class="org-field"><span class="org-field-lbl">Escola:</span><span class="org-field-val">' + _esc(lst.escola) + "</span></div>" : "") +
       (lst.anoSerie  ? '<div class="org-field"><span class="org-field-lbl">Ano/Série:</span><span class="org-field-val">' + _esc(lst.anoSerie) + "</span></div>" : "") +
@@ -17421,6 +17439,7 @@ function sepBuildSchoolLinkBlockHtml(lists) {
         '<input type="radio" name="sep-school-link-choice" value="' + _esc(lst.id) + '" ' + checked + ' onchange="sepUpdateGenButtonState()" style="margin-top:3px;" />' +
         "<div>" +
         '<div style="font-weight:700;color:#1a2a5e;">' + _esc(lst.label) + "</div>" +
+        '<div class="cidade-val" style="font-size:.8rem;color:#444;">' + (lst.city ? "Cidade: " + _esc(lst.city) : "<em>" + _CIDADE_NAO_INFORMADA + "</em>") + "</div>" +
         (lst.school        ? '<div style="font-size:.8rem;color:#444;">Escola: ' + _esc(lst.school) + "</div>" : "") +
         (lst.grade         ? '<div style="font-size:.8rem;color:#444;">Ano/Série: ' + _esc(lst.grade) + "</div>" : "") +
         (lst.segment       ? '<div style="font-size:.8rem;color:#444;">Segmento: ' + _esc(lst.segment) + "</div>" : "") +
